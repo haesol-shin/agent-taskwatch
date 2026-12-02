@@ -2107,6 +2107,9 @@ class Transaction:
                     continue
             break
         self.verify_tree()
+        # Only jobs that can install need to exclude other landings during push CI.
+        if self.state["install"]["status"] == "disabled":
+            fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
         self.post_merge_ci()
         self.install()
         from .job_runner import _apply

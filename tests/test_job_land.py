@@ -1840,6 +1840,57 @@ def test_post_merge_ci_verifies_the_squash_before_install(make):
     assert lab.hook_calls()[0]["argv"] == ["install", squash, str(lab.repo.resolve())]
 
 
+@pytest.mark.parametrize(
+    "with_install",
+    [False, True],
+    ids=["install-disabled", "install-enabled"],
+)
+def test_repository_lock_during_post_merge_ci_and_install(make, monkeypatch, with_install):
+    lab = make(window=60) if with_install else make(window=60, install=None)
+    lab.accept()
+    lock_path = lab.repo / ".git" / "taskwatch-land.lock"
+
+    def lock_available():
+        with lock_path.open("a") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    inspect_merged_ci = job_land.Boundary.inspect_merged_ci
+    command = job_land.Transaction.command
+    observations = []
+
+    def observe(api, *args, **kwargs):
+        state = lab.land()
+        assert state["tree_verified"] and state["post_merge_ci"]["status"] == "observing"
+        observations.append(("ci", lock_available()))
+        return inspect_merged_ci(api, *args, **kwargs)
+
+    def run_command(tx, argv, **kwargs):
+        is_install = with_install and argv[:2] == lab.install_argv[:2]
+        if is_install:
+            assert lab.land()["post_merge_ci"]["status"] == "success"
+            observations.append(("install start", lock_available()))
+        result = command(tx, argv, **kwargs)
+        if is_install:
+            observations.append(("install end", lock_available()))
+        return result
+
+    monkeypatch.setattr(job_land.Boundary, "inspect_merged_ci", observe)
+    monkeypatch.setattr(job_land.Transaction, "command", run_command)
+    job = lab.put("land")
+    config = load_job_config(lab.root)
+    assert run_job(lab.jobs, config, job.id, job.attempt) == 0
+    assert lab.get().stage == "deliver_pending"
+    if with_install:
+        assert observations == [("ci", False), ("install start", False), ("install end", False)]
+    else:
+        assert observations == [("ci", True)]
+    assert lock_available()
+
+
 def test_a_failing_post_merge_run_parks_and_a_resume_never_merges_again(make):
     lab = make(window=60)
     lab.accept()
