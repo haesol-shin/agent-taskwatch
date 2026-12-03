@@ -181,13 +181,14 @@ def _ends_with_pointer(line: str) -> bool:
 
 # --- composition ---------------------------------------------------------------------------
 
-# The card's three labels, by `language` in jobs-config.json. The order is the card's order.
+# The card's four labels, by `language` in jobs-config.json. The order is the card's order.
 LABELS = {
-    "en": ("Changed", "Small problems left", "Not checked"),
+    "en": ("Changed", "Small problems left", "Not checked", "Post-merge CI"),
     "ko": (
         "\ubc14\ub010 \uac83",
         "\ub0a8\uc740 \uc791\uc740 \ubb38\uc81c",
         "\ud655\uc778\ud558\uc9c0 \ubabb\ud55c \uac83",
+        "\ubcd1\ud569 \ub4a4 CI",
     ),
 }
 _GOAL_CHARS = 100
@@ -262,9 +263,9 @@ def compose(jobs: Jobs, config: JobConfig, job: JobState) -> list[str]:
 
 def card(jobs: Jobs, config: JobConfig, job: JobState) -> list[str]:
     """The message the owner reads: the worker's conclusion, a blank line, then only the lists
-    that have content. `Changed` is the worker's `## Card` bullets; the other two come from the
+    that have content. `Changed` is the worker's `## Card` bullets; the next two come from the
     accepted review: the `summary` of each P2 or P3 finding, and the items of `not_checked`
-    split on `; `."""
+    split on `; `; the last comes from the landing record."""
     review = _base_review(job)
     own = sections(read_worker_brief(jobs, job)).get("Card", [])
     conclusion = [line for line in own if not line.startswith("-")]
@@ -274,6 +275,7 @@ def card(jobs: Jobs, config: JobConfig, job: JobState) -> list[str]:
         [line[1:].strip() for line in changed],
         _small_problems(job, review, config.language or "en"),
         _items(review.get("not_checked")) + _bot_not_checked(job, config.language or "en"),
+        _post_merge_ci(job),
     )
     # A job without a worker brief (a review-only job) has no conclusion: the verdict stands in.
     verdict = review.get("verdict") or "none"
@@ -282,6 +284,20 @@ def card(jobs: Jobs, config: JobConfig, job: JobState) -> list[str]:
         if bullets:
             lines += ["", label, *_bounded(bullets)]
     return lines
+
+
+def _post_merge_ci(job: JobState) -> list[str]:
+    """The merged commit's CI result of an install-disabled landing, which never stops on it."""
+    land = job.land_state
+    ci = land.get("post_merge_ci", {})
+    if land.get("install", {}).get("status") != "disabled" or not land.get("verified"):
+        return []
+    runs = [
+        f"{e['name']} {e['conclusion'] or e['status']}"
+        for e in ci.get("evidence", ())
+        if e.get("kind") == "run" and e.get("conclusion") != "success"
+    ]
+    return [", ".join([ci.get("status", "none"), *runs])]
 
 
 def _bounded(items: list[str]) -> list[str]:

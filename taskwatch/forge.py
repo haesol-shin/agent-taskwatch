@@ -870,13 +870,14 @@ class GitHub:
         """Read the default-branch CI registered for one exact commit.
 
         Only a push run on the default branch proves that the merged commit was built. PR
-        runs, other branches and other events never count, so empty evidence means no push
-        workflow registered for that commit.
+        runs, other branches and other events never count, and neither do the optional check
+        runs and statuses of their suites, so empty evidence means no push workflow registered
+        for that commit.
         """
         sha = _sha(sha)
         exclude_apps = _apps(exclude_apps)
         runs = self._merged_runs(repo, sha)
-        return CI(sha, self._ci_evidence(repo, sha, runs, exclude_apps))
+        return CI(sha, self._ci_evidence(repo, sha, runs, exclude_apps, only_run_suites=True))
 
     def _merged_runs(self, repo: Repository, sha: str) -> list[dict]:
         rows = self._rows(
@@ -897,12 +898,27 @@ class GitHub:
         return list(latest.values())
 
     def _ci_evidence(
-        self, repo: Repository, head_sha: str, runs: list[dict], exclude_apps: tuple[str, ...]
+        self,
+        repo: Repository,
+        head_sha: str,
+        runs: list[dict],
+        exclude_apps: tuple[str, ...],
+        *,
+        only_run_suites: bool = False,
     ) -> tuple[CIEvidence, ...]:
-        """The shared verdict evidence: registered checks, statuses, runs and required gaps."""
+        """The shared verdict evidence: registered checks, statuses, runs and required gaps.
+
+        `only_run_suites` keeps an optional check only when it belongs to one of `runs` and drops
+        optional statuses, which no run owns; required contexts always stay.
+        """
         required = self._required(repo)
         evidence = self._checks(repo, head_sha, required, runs, exclude_apps)
         evidence.extend(self._statuses(repo, head_sha, required))
+        if only_run_suites:
+            suites = {_int(row.get("check_suite_id")) for row in runs}
+            evidence = [
+                e for e in evidence if e.required or (e.kind == "check" and e.suite_id in suites)
+            ]
         for row in runs:
             suite_id = _int(row.get("check_suite_id"))
             is_required = any(e.required and e.suite_id == suite_id for e in evidence)
