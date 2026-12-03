@@ -83,9 +83,11 @@ def collect(
         raise ValueError("split independent publication units into jobs")
     units = {}
     for unit in job.public_text:
-        base = resolve_commit(workspace, unit["base"], env)
+        # The unit base only says "the whole job range": it follows the job base, which a
+        # base correction after submit may have moved. Submit already refused a mismatch.
+        base = resolve_commit(workspace, job.base, env)
         head = resolve_commit(workspace, unit["head"], env)
-        if base != resolve_commit(workspace, job.base, env) or head != head_sha(workspace, env):
+        if head != head_sha(workspace, env):
             raise ValueError("public text must cover the complete job base and result HEAD")
         commits = range_messages(workspace, base, head, env)
         title, body, commit = (

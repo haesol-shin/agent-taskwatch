@@ -343,7 +343,7 @@ The item shape remains `{"id": "pr1", "base": "<ref>", "head": "HEAD"}`; `head` 
 
 A repository that requires the squash commit to be the pull request title with a blank body lets the item add `"blank_squash_body": true`. The key is optional and, when present, must be `true`; it is stored only when declared, so existing job records stay valid and a unit without it keeps the mandatory squash body.
 
-The item's external `base` resolves and is pinned at submission; checks require that commit to equal the job's effective workspace base, and its `head` must resolve to the complete result `HEAD`.
+The item's external `base` resolves and is pinned at submission, where it must equal the job's effective base or submit refuses it. After submit the text range starts at the job's current base, so a base correction on resume or amendment moves the range with it, for the text and for the commit message rules alike, and the stored unit base is not read; the unit `head` must resolve to the complete result `HEAD`.
 
 When the job `base` is `@<receipt key>`, the item's `base` takes the same `@<receipt key>`. The stored item keeps the reference, and workspace creation resolves both bases to one commit: the predecessor's accepted branch tip, or its verified landed S (see [Code job work folders](#code-job-work-folders)). Submit refuses an item receipt reference different from the job base. A literal commit or ref is refused until the predecessor result resolves to an immutable commit: a nonlanding predecessor must have passed checks and review, while a landing predecessor must have an accepted tip or verified landed S. When it resolves at submit, a literal item base equal to the effective job base stays accepted.
 
