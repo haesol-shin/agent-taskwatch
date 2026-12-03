@@ -320,18 +320,35 @@ def _workspace(
     path = folder / "worktree"
     if (path / ".git").exists():
         # A resumed job keeps its folder and branch.
-        return path, job_workspace.adopt(job, path, env)
+        try:
+            return path, job_workspace.adopt(
+                job, path, env, _setup_beat(jobs, job), config.stall_seconds / 3
+            )
+        except job_workspace.WorkspaceError as exc:
+            raise StepError(str(exc)) from exc
     if path.exists() and any(path.iterdir()):
         raise StepError("the job worktree folder exists but is not a worktree")
     try:
         if jobs is not None:
-            prepared = job_workspace.prepare(job, env, jobs)
+            prepared = job_workspace.prepare(job, env, jobs, config)
             if not _cas(jobs, job, {job.stage}, lambda current: prepared):
                 raise StaleAttempt
             job = replace(job, **prepared)
-        return path, job_workspace.create(job, path, config, env, jobs=jobs)
+        return path, job_workspace.create(
+            job, path, config, env, jobs=jobs, beat=_setup_beat(jobs, job)
+        )
     except (job_workspace.WorkspaceError, subprocess.TimeoutExpired) as exc:
         raise StepError(str(exc) or type(exc).__name__) from exc
+
+
+def _setup_beat(jobs: Jobs, job: JobState) -> Callable[[], None]:
+    """Keep the evidence of the open attempt fresh while a setup step runs."""
+
+    def beat() -> None:
+        if not _cas(jobs, job, {job.stage}, lambda current: {"evidence_at": _now()}):
+            raise StaleAttempt
+
+    return beat
 
 
 def _docs_source(folder: str = "review") -> Path:

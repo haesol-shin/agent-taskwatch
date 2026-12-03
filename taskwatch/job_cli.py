@@ -397,6 +397,7 @@ def _init(root: Path, unit_dir: Path | None) -> dict:
     data.pop("review_mode")
     data.pop("install_command")
     data.pop("install_commands")
+    data.pop("worktree_setup_commands")
     data.pop("review_bots")
     data.pop("review_bot_wait")
     data.pop("land_base_update")
