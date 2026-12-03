@@ -775,6 +775,30 @@ def _fix_history(job: JobState) -> tuple[str, float, Mapping | None]:
     return latest, 0, ci
 
 
+def _ci_detail(ci: Mapping) -> str:
+    """The failing checks and log files a CI fix event recorded, for the fix prompt."""
+    lines = []
+    for item in ci.get("ci_failures") or ():
+        workflow = f", workflow {item['workflow']}" if item.get("workflow") else ""
+        run = f", run {item['run_id']}" if item.get("run_id") else ""
+        lines.append(f"- {item.get('name')} ({item.get('conclusion')}{workflow}{run})")
+    if lines:
+        lines.insert(0, "\nFailing checks:")
+    logs = []
+    for log in ci.get("ci_logs") or ():
+        if "job" not in log:
+            logs.append(f"- run {log['run_id']}: {log['error']}")
+            continue
+        step = f", failed step: {log['step']}" if log.get("step") else ""
+        where = log.get("path") or f"{log['error']} ({log.get('url') or 'no URL'})"
+        logs.append(f"- run {log['run_id']}, job {log['job']}{step}: {where}")
+    if logs:
+        logs.insert(0, "\nLog tails (last lines of each failed job; read the file):")
+    elif lines:
+        logs.append("\nNo Actions job log is available for these checks.")
+    return "\n".join(lines + logs)
+
+
 def _fix_reason(job: JobState) -> str:
     latest, fixed_at, ci = _fix_history(job)
     parts = []
@@ -817,7 +841,9 @@ def _fix_reason(job: JobState) -> str:
     if ci is not None:
         parts.append(
             "The CI run of the published pull request failed. The same branch and pull "
-            "request stay open; fix the cause and finish.\n" + str(ci.get("message", ""))
+            "request stay open; fix the cause and finish.\n"
+            + str(ci.get("message", ""))
+            + _ci_detail(ci)
         )
     return "\n\n".join(parts) or "No failure is recorded. Re-verify the result against the spec."
 
