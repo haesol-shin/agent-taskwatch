@@ -414,15 +414,29 @@ def test_no_text_change_means_no_only_text_changed_claim(unit_env):
     assert "only text changed" not in prompt and "Text changed since" not in prompt
 
 
-def test_a_partial_base_cannot_pass_the_check(unit_env):
+def test_a_base_change_after_submit_moves_the_text_range(unit_env):
     unit_env.commit("feat(x): first\n\nWhy one.")
     first = git(unit_env.tree, "rev-parse", "HEAD")
     git(unit_env.tree, "commit", "--allow-empty", "-m", "fix(x): second\n\nWhy two.")
-    unit = {**unit_env.get().public_text[0], "base": first}
-    assert unit_env.run("check", public_text=(unit,)) == 0
+    assert unit_env.run("check", base=first) == 0
     job = unit_env.get()
-    assert job.stage == "fix" and job.texts == {}
-    assert any("complete job base and result HEAD" in p for p in job.checks[-1]["problems"])
+    assert job.stage == "review", job.checks[-1]["problems"]
+    assert job.texts["pr"]["base"] == first
+    assert [m.startswith("fix(x): second") for m in job_text_messages(unit_env)] == [True]
+
+
+def test_a_commit_before_the_moved_base_is_not_checked_for_its_message(unit_env):
+    git(unit_env.tree, "commit", "--allow-empty", "-m", "Merge upstream work")
+    moved = git(unit_env.tree, "rev-parse", "HEAD")
+    unit_env.commit("feat(x): add\n\nWhy it is needed.")
+    assert unit_env.run("check", base=moved) == 0
+    job = unit_env.get()
+    assert job.stage == "review", job.checks[-1]["problems"]
+
+
+def job_text_messages(env: UnitEnv) -> list[str]:
+    units = job_text.collect(env.get(), env.tree, env.folder(), job_environment({}))
+    return list(units["pr"].messages)
 
 
 def test_a_blank_pr_body_cannot_be_reviewed(unit_env):

@@ -1474,17 +1474,17 @@ def _text_problems(
     for unit in job.public_text:
         name = f"public text {unit['id']}"
         try:
-            for ref in (unit["base"], unit["head"]):
+            for ref in (job.base, unit["head"]):
                 try:
                     resolve_commit(workspace, ref, env)
                 except ValueError as exc:
                     raise ValueError(f"{ref} does not resolve: {exc}") from exc
-            commits = range_messages(workspace, unit["base"], unit["head"], env)
+            commits = range_messages(workspace, job.base, unit["head"], env)
         except (ValueError, OSError) as exc:
             problems.append(f"{name}: {exc}")
             continue
         if not commits:
-            problems.append(f"{name}: no commits in {unit['base']}..{unit['head']}")
+            problems.append(f"{name}: no commits in {job.base}..{unit['head']}")
         for sha, message in commits:
             problems += [
                 f"{name}: commit {sha[:7]}: {p}"
