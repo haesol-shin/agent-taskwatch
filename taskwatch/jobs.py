@@ -157,6 +157,9 @@ class JobState:
     # The omp model role the job's work and fix launch with, frozen at submit. Empty keeps the
     # host command as written.
     worker_role: str = ""
+    # The worker mode the submission named, frozen with the job. Empty follows the host
+    # `worker_mode` as before; a named mode never falls back to the other one.
+    worker_mode: str = ""
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -605,6 +608,7 @@ class Jobs:
                 )
                 data.setdefault("merge_method", (host.merge_method or {}).get(identity, "squash"))
                 data.setdefault("ci_fix_max", (host.ci_fix_max or {}).get(identity, 2))
+            _worker_mode_allowed(data, host)
             _worker_role_allowed(data, host)
             _resolve_receipt_tokens(data, existing, host.branch_prefix)
             _public_text_base(data, existing)
@@ -702,6 +706,7 @@ _AMEND_SCOPE = frozenset(
         "public_text",
         "max_reviews",
         "worker_role",
+        "worker_mode",
     }
 )
 _AMEND_STAGES = frozenset({"queued", "approval_wait", "work", "check", "review", "fix", "land"})
@@ -958,6 +963,7 @@ _OPTIONAL_FIELDS = {
     "land",
     "spec_mode",
     "worker_role",
+    "worker_mode",
     "ci_before_review",
     "merge_method",
     "ci_fix_max",
@@ -1111,8 +1117,7 @@ def _submission(payload: dict) -> dict:
         _public_text_field(data, review_only)
     _land_field(data, review_only)
     _flow_fields(data)
-    if "worker_role" in data:
-        _worker_role_field(data, review_only)
+    _worker_fields(data, review_only)
     data.setdefault("predecessors", [])
     _strings(data["predecessors"], "predecessors")
     _controls(data)
@@ -1165,13 +1170,37 @@ def _worker_role_field(data: dict, review_only: bool) -> None:
         raise ValueError("worker_role applies only to a job with a work stage")
 
 
+def _worker_fields(data: dict, review_only: bool) -> None:
+    if "worker_role" in data:
+        _worker_role_field(data, review_only)
+    if "worker_mode" in data:
+        _worker_mode_field(data, review_only)
+
+
+def _worker_mode_field(data: dict, review_only: bool) -> None:
+    if data["worker_mode"] not in ("rpc", "print"):
+        raise ValueError("worker_mode must be one of: rpc, print")
+    if review_only:
+        raise ValueError("worker_mode applies only to a job with a work stage")
+
+
+def _effective_worker_mode(data: dict, host: JobConfig) -> str:
+    return data.get("worker_mode") or host.worker_mode
+
+
+def _worker_mode_allowed(data: dict, host: JobConfig) -> None:
+    """A print job needs the host's `worker_command`; nothing is stored without it."""
+    if data.get("worker_mode") == "print" and host.worker_command is None:
+        raise ValueError("worker_mode print needs host worker_command")
+
+
 def _worker_role_allowed(data: dict, host: JobConfig) -> None:
     """A role is a selector the host allows and only an RPC worker can use."""
     role = data.get("worker_role", "")
     if not role:
         return
-    if host.worker_mode != "rpc":
-        raise ValueError("worker_role needs host worker_mode rpc")
+    if _effective_worker_mode(data, host) != "rpc":
+        raise ValueError("worker_role needs worker_mode rpc")
     if host.worker_roles is None:
         raise ValueError("worker_role needs host worker_roles")
     if role not in host.worker_roles:
@@ -1553,6 +1582,8 @@ def _validate_controls(job: dict) -> None:
     role = job.get("worker_role", "")
     if not isinstance(role, str) or (role and not WORKER_ROLE.fullmatch(role)):
         raise RecordError("jobs.jsonl: invalid worker_role")
+    if job.get("worker_mode", "") not in ("", "rpc", "print"):
+        raise RecordError("jobs.jsonl: invalid worker_mode")
     if job["resume_stage"] not in STAGES:
         raise RecordError("jobs.jsonl: invalid resume stage")
     if type(job.get("expected_wait_seconds")) is not int or job["expected_wait_seconds"] < 0:

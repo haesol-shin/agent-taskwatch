@@ -881,7 +881,7 @@ def test_submission_freezes_an_allowed_worker_role(tmp_path):
                 "worker_command": ["worker.invalid"],
                 "worker_roles": ["@strong"],
             },
-            "worker_role needs host worker_mode rpc",
+            "worker_role needs worker_mode rpc",
         ),
     ],
 )
@@ -1583,3 +1583,55 @@ def test_lineage_cancel_refuses_a_commit_that_origin_lacks(tmp_path, capsys, rev
     assert _cancel_cli(root, first.id, "--landed-as", sha) == 1
     assert "taskwatch:" in capsys.readouterr().err
     assert jobs.load()[first.id] == first
+
+
+def test_submission_freezes_a_print_job_on_an_rpc_host_and_an_rpc_job_on_a_print_host(tmp_path):
+    root = tmp_path / "root"
+    path = host_config(root, worker_command=["worker.invalid"])
+    jobs = Jobs(root)
+    printed = jobs.submit(_code_payload(tmp_path, "msg:1", worker_mode="print"), 10)
+    follows = jobs.submit(_code_payload(tmp_path, "msg:2"), 20)
+    assert (printed.worker_mode, follows.worker_mode) == ("print", "")
+    data = {**json.loads(path.read_text(encoding="utf-8")), "worker_mode": "print"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    rpc = jobs.submit(_code_payload(tmp_path, "msg:3", worker_mode="rpc"), 30)
+    data = {key: value for key, value in data.items() if key != "worker_command"}
+    data["worker_mode"] = "rpc"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    loaded = jobs.load()
+    assert (loaded[printed.id].worker_mode, loaded[rpc.id].worker_mode) == ("print", "rpc")
+
+
+def test_submission_refuses_print_without_a_host_worker_command_and_stores_nothing(tmp_path):
+    root = tmp_path / "root"
+    host_config(root)
+    jobs = Jobs(root)
+    with pytest.raises(ValueError, match="worker_mode print needs host worker_command"):
+        jobs.submit(_code_payload(tmp_path, "msg:1", worker_mode="print"))
+    assert jobs.load() == {}
+
+
+@pytest.mark.parametrize("mode", ["fast", "", None, 1, ["print"]])
+def test_submission_rejects_an_unknown_worker_mode(tmp_path, mode):
+    root = tmp_path / "root"
+    host_config(root, worker_command=["worker.invalid"])
+    jobs = Jobs(root)
+    with pytest.raises(ValueError, match="worker_mode must be one of"):
+        jobs.submit(_code_payload(tmp_path, "msg:1", worker_mode=mode))
+    assert jobs.load() == {}
+
+
+def test_a_print_job_cannot_carry_a_worker_role_but_an_rpc_job_on_a_print_host_can(tmp_path):
+    root = tmp_path / "root"
+    host_config(root, worker_command=["worker.invalid"], worker_roles=["@strong"])
+    jobs = Jobs(root)
+    with pytest.raises(ValueError, match="worker_role needs worker_mode rpc"):
+        jobs.submit(_code_payload(tmp_path, "msg:1", worker_mode="print", worker_role="@strong"))
+    assert jobs.load() == {}
+    host_config(
+        root, worker_mode="print", worker_command=["worker.invalid"], worker_roles=["@strong"]
+    )
+    with pytest.raises(ValueError, match="worker_role needs worker_mode rpc"):
+        jobs.submit(_code_payload(tmp_path, "msg:2", worker_role="@strong"))
+    job = jobs.submit(_code_payload(tmp_path, "msg:3", worker_mode="rpc", worker_role="@strong"))
+    assert (job.worker_mode, job.worker_role) == ("rpc", "@strong")

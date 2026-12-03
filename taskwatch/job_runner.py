@@ -1308,10 +1308,12 @@ def _worker_identity(ctx: Ctx) -> tuple[str, tuple[str, ...]]:
     for event in reversed(ctx.job.events):
         if event.get("type") == "worker_launch" and event.get("attempt") == ctx.job.attempt:
             return event.get("mode", "rpc"), tuple(event["argv"])
-    mode = "rpc" if ctx.job.attempt <= ctx.job.legacy_worker_attempt else ctx.config.worker_mode
+    mode = ctx.job.worker_mode or (
+        "rpc" if ctx.job.attempt <= ctx.job.legacy_worker_attempt else ctx.config.worker_mode
+    )
     command = ctx.config.omp_command if mode == "rpc" else ctx.config.worker_command
     if not command:
-        raise StepError("worker_mode print needs worker_command")
+        raise StepError("worker_mode print needs worker_command; the job never falls back to rpc")
     if mode == "rpc" and ctx.job.worker_role:
         command = _role_command(command, ctx.job.worker_role)
     program = command[0]

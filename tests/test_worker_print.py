@@ -490,3 +490,73 @@ def test_legacy_rpc_attempt_before_session_open_keeps_backend(tmp_path, monkeypa
     assert current.session_path.endswith("s1.jsonl")
     assert current.legacy_worker_attempt == old.attempt
     assert next(e for e in current.events if e["type"] == "worker_launch")["mode"] == "rpc"
+
+
+def job_env(tmp_path, monkeypatch, host: dict, mode: str, **settings) -> Env:
+    """A job that names its worker mode under a host config the runner then receives."""
+    host_config(tmp_path / "root", **host)
+    return Env(tmp_path, monkeypatch, worker_mode=mode, **settings)
+
+
+def worker_argv(tmp_path) -> list[str]:
+    return list(command(WORKER, files=GOOD_FILES, audit=str(tmp_path / "worker.jsonl")))
+
+
+def test_a_print_job_runs_the_print_worker_on_an_rpc_host(tmp_path, monkeypatch):
+    argv = worker_argv(tmp_path)
+    env = job_env(tmp_path, monkeypatch, {"worker_command": argv}, "print")
+    env.config = replace(
+        env.config,
+        worker_command=tuple(argv),
+        omp_command=("unavailable-omp.invalid",),
+        env={"WORKER_MARKER": "synthetic"},
+    )
+    assert env.run("work") == 0
+    job = env.get()
+    launch = next(event for event in job.events if event["type"] == "worker_launch")
+    assert launch["mode"] == "print" and job.session_path == ""
+    assert audit(tmp_path / "worker.jsonl")[0]["cwd"] == job.workspace
+
+
+def test_an_rpc_job_launches_omp_on_a_print_host(tmp_path, monkeypatch):
+    argv = worker_argv(tmp_path)
+    host = {"worker_mode": "print", "worker_command": argv}
+    env = job_env(tmp_path, monkeypatch, host, "rpc")
+    env.config = replace(env.config, worker_mode="print", worker_command=tuple(argv))
+    from tests.test_job_runner import work_turn
+
+    env.scenario([work_turn()])
+    assert env.run("work") == 0
+    launch = next(event for event in env.get().events if event["type"] == "worker_launch")
+    assert launch["mode"] == "rpc"
+    assert not (tmp_path / "worker.jsonl").exists()
+
+
+def test_a_host_change_after_submit_does_not_move_a_frozen_print_job(tmp_path, monkeypatch):
+    argv = worker_argv(tmp_path)
+    env = job_env(tmp_path, monkeypatch, {"worker_command": argv}, "print")
+    env.config = replace(
+        env.config,
+        worker_mode="rpc",
+        worker_command=tuple(argv),
+        omp_command=("unavailable-omp.invalid",),
+        env={"WORKER_MARKER": "synthetic"},
+    )
+    assert env.run("work") == 0
+    launch = next(event for event in env.get().events if event["type"] == "worker_launch")
+    assert launch["mode"] == "print" and (tmp_path / "worker.jsonl").exists()
+
+
+def test_a_print_job_without_a_host_command_fails_and_never_falls_back_to_rpc(
+    tmp_path, monkeypatch
+):
+    argv = worker_argv(tmp_path)
+    env = job_env(tmp_path, monkeypatch, {"worker_command": argv}, "print")
+    env.scenario([])
+    # The host dropped its worker_command after submit; the default config has none.
+    assert env.config.worker_command is None
+    assert env.run("work") != 0
+    job = env.get()
+    assert "needs worker_command" in job.error
+    assert not any(event["type"] == "worker_launch" for event in job.events)
+    assert not (env.state / "log.jsonl").exists()

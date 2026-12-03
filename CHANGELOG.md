@@ -4,6 +4,9 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 
 ## [Unreleased]
 
+### Added
+- A submission can name `worker_mode` (`rpc` or `print`) so one host keeps omp RPC as the default and sends chosen jobs to its print worker. A job that names no mode follows the host setting as before ([worker execution](docs/configuration.md#worker-execution)).
+
 ### Changed
 - Landing without an install hook releases the repository lock after verifying the merged tree, before waiting for [post-merge CI](docs/configuration.md#post-merge-verification).
 - `WORKFLOW.md` and the work and fix messages tell the worker not to run the whole suite or the check command while working and not to put a short timeout on a test run, so a slow host no longer cuts off a run and restarts the check ([configuration](docs/configuration.md#checking-a-result-before-it-ends)).
