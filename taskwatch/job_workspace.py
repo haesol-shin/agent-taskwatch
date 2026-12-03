@@ -14,14 +14,18 @@ import re
 import shutil
 import signal
 import subprocess
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
-from .jobs import JobConfig, Jobs, JobState, follow_links
+from .jobs import JobConfig, Jobs, JobState, follow_links, origin_identity
 
 FETCH_TIMEOUT = 5.0
 LOCAL_TIMEOUT = 30.0
 FALLBACK_BRANCH = "main"
+SETUP_TIMEOUT = 1800.0  # per setup step
+SETUP_DONE = "setup.done"
 
 
 class WorkspaceError(Exception):
@@ -163,7 +167,107 @@ def _landed_base(target: str, predecessor: JobState, sha: str, env: Mapping[str,
     return sha
 
 
-def prepare(job: JobState, env: Mapping[str, str], jobs: Jobs | None = None) -> dict:
+def setup_steps(job: JobState, config: JobConfig) -> list[dict]:
+    """The host steps for the job's repository; none when it has no entry or no known identity."""
+    commands = config.worktree_setup_commands
+    if not commands:
+        return []
+    hosts = tuple({key.split("/", 1)[0] for key in commands})
+    identity = origin_identity(job.target, hosts)
+    return [{"cwd": step["cwd"], "argv": list(step["argv"])} for step in commands.get(identity, ())]
+
+
+def run_setup(
+    job: JobState,
+    path: Path,
+    env: Mapping[str, str],
+    beat: Callable[[], None] | None = None,
+    every: float = SETUP_TIMEOUT,
+) -> None:
+    """Run the frozen setup steps in the new worktree, once. A failed step stops the job.
+
+    `beat` is called every `every` seconds while a step runs, so the job keeps fresh evidence
+    and a long install is not mistaken for a stall; it may raise to abandon the step, which
+    then kills the step's process group.
+
+    Output goes to `logs/setup-<n>.log` of the job folder; `logs/setup.done` marks success, so a
+    recovered worktree is not set up again.
+    """
+    if not job.setup_steps:
+        return
+    logs = path.parent / "logs"
+    done = logs / SETUP_DONE
+    if done.exists():
+        return
+    logs.mkdir(parents=True, exist_ok=True)
+    root = path.resolve()
+    for number, step in enumerate(job.setup_steps, 1):
+        log = logs / f"setup-{number}.log"
+        argv = list(step["argv"])
+        cwd = root / step["cwd"]
+        if not cwd.resolve().is_relative_to(root) or not cwd.is_dir():
+            raise WorkspaceError(
+                f"setup step {number} folder is not in the worktree: {step['cwd']}"
+            )
+        try:
+            with open(log, "wb") as out:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    env=dict(env),
+                    start_new_session=True,
+                )
+                code = _wait_step(proc, number, log, beat, every)
+        except OSError as exc:
+            raise WorkspaceError(f"setup step {number} could not start: {exc}: log {log}") from exc
+        if code != 0:
+            raise WorkspaceError(f"setup step {number} exited with {code}: log {log}")
+    done.write_text("", encoding="utf-8")
+
+
+def _wait_step(
+    proc: subprocess.Popen,
+    number: int,
+    log: Path,
+    beat: Callable[[], None] | None,
+    every: float,
+) -> int:
+    deadline = time.monotonic() + SETUP_TIMEOUT
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, SETUP_TIMEOUT)
+            try:
+                return proc.wait(timeout=min(every, remaining))
+            except subprocess.TimeoutExpired:
+                if beat is not None:
+                    beat()
+    except subprocess.TimeoutExpired:
+        _kill(proc)
+        raise WorkspaceError(
+            f"setup step {number} timed out after {SETUP_TIMEOUT:g}s: log {log}"
+        ) from None
+    except BaseException:
+        _kill(proc)
+        raise
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def prepare(
+    job: JobState,
+    env: Mapping[str, str],
+    jobs: Jobs | None = None,
+    config: JobConfig | None = None,
+) -> dict:
     """Resolve the immutable base before the runner records its worktree creation intent."""
     if job.workspace_state == "prepared":
         return {"base": job.base, "base_note": job.base_note, "workspace_state": "prepared"}
@@ -187,6 +291,8 @@ def prepare(job: JobState, env: Mapping[str, str], jobs: Jobs | None = None) -> 
             {**unit, "base": sha} if unit["base"].startswith("@") else dict(unit)
             for unit in job.public_text
         ]
+    if config is not None and (steps := setup_steps(job, config)):
+        prepared["setup_steps"] = steps
     return prepared
 
 
@@ -196,24 +302,34 @@ def create(
     config: JobConfig,
     env: Mapping[str, str],
     jobs: Jobs | None = None,
+    beat: Callable[[], None] | None = None,
 ) -> dict:
     """Add the worktree on a new branch; return the record fields that describe it."""
-    prepared = prepare(job, env, jobs)
+    prepared = prepare(job, env, jobs, config)
     sha, note = prepared["base"], prepared["base_note"]
     branch = f"{config.branch_prefix}{job.id[:8]}"
     proc = _git(job.target, env, "worktree", "add", "-b", branch, os.fspath(path), sha)
     if proc.returncode != 0:
         raise WorkspaceError(f"git worktree add failed: {proc.stderr}")
+    steps = prepared.get("setup_steps", job.setup_steps)
+    run_setup(replace(job, setup_steps=steps), path, env, beat, config.stall_seconds / 3)
     return {
         "base": sha,
         "base_note": note,
         "branch": branch,
         "workspace_state": "active",
         "branch_state": "kept",
+        **({"setup_steps": steps} if steps else {}),
     }
 
 
-def adopt(job: JobState, path: Path, env: Mapping[str, str]) -> dict:
+def adopt(
+    job: JobState,
+    path: Path,
+    env: Mapping[str, str],
+    beat: Callable[[], None] | None = None,
+    every: float = SETUP_TIMEOUT,
+) -> dict:
     """Record a worktree that exists but was never recorded: setup was interrupted before it.
 
     A detached worktree is from a record that predates this lifecycle and stays unmanaged.
@@ -223,6 +339,7 @@ def adopt(job: JobState, path: Path, env: Mapping[str, str]) -> dict:
     proc = _git(path, env, "branch", "--show-current")
     if proc.returncode != 0 or not proc.stdout:
         return {}
+    run_setup(job, path, env, beat, every)
     return {"branch": proc.stdout, "workspace_state": "active", "branch_state": "kept"}
 
 

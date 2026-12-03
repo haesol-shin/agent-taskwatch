@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -177,6 +178,114 @@ def test_interrupted_setup_is_adopted_on_resume(tmp_path, remote):
     _, changes = job_runner._workspace(job, folder, JobConfig(), ENV)
     _, adopted = job_runner._workspace(job, folder, JobConfig(), ENV)  # nothing was recorded
     assert adopted["branch"] == changes["branch"] and adopted["workspace_state"] == "active"
+
+
+# --- setup steps ---------------------------------------------------------------------------
+
+IDENTITY = "forge.invalid/owner/repo"
+
+
+def py(code: str, cwd: str = "") -> dict:
+    return {"cwd": cwd, "argv": [sys.executable, "-c", code]}
+
+
+def with_steps(remote: Remote, steps: list[dict], key: str = IDENTITY) -> JobConfig:
+    git(remote.target, "remote", "set-url", "origin", f"https://{IDENTITY}.git")
+    return JobConfig(worktree_setup_commands={key: steps})
+
+
+def test_setup_steps_run_in_order_in_their_folders(tmp_path, remote):
+    config = with_steps(
+        remote,
+        [
+            py("import os; os.mkdir('sub'); print('first')"),
+            py("import os; open('here.txt','w').write(os.path.basename(os.getcwd()))", "sub"),
+        ],
+    )
+    job = code_job(tmp_path, remote.target)
+    folder = Jobs(tmp_path / "home").folder(job)
+    path, changes = job_runner._workspace(job, folder, config, ENV)
+    assert (path / "sub" / "here.txt").read_text(encoding="utf-8") == "sub"
+    assert (folder / "logs" / "setup-1.log").read_text(encoding="utf-8") == "first\n"
+    assert changes["setup_steps"][1]["cwd"] == "sub"
+
+
+def test_setup_uses_the_job_environment(tmp_path, remote):
+    config = with_steps(remote, [py("import os; open('v','w').write(os.environ['SETUP_VAR'])")])
+    job = code_job(tmp_path, remote.target)
+    folder = Jobs(tmp_path / "home").folder(job)
+    path, _ = job_runner._workspace(job, folder, config, {**ENV, "SETUP_VAR": "yes"})
+    assert (path / "v").read_text(encoding="utf-8") == "yes"
+
+
+@pytest.mark.parametrize("entry", [None, "forge.invalid/owner/other"])
+def test_no_entry_for_the_repository_runs_no_command(tmp_path, remote, entry):
+    config = JobConfig()
+    if entry:
+        config = with_steps(remote, [py("open('ran','w')")], entry)
+    job = code_job(tmp_path, remote.target)
+    folder = Jobs(tmp_path / "home").folder(job)
+    path, changes = job_runner._workspace(job, folder, config, ENV)
+    assert not (path / "ran").exists() and "setup_steps" not in changes
+    assert not (folder / "logs").exists()
+
+
+def test_a_failing_step_stops_with_exit_code_and_log(tmp_path, remote):
+    config = with_steps(remote, [py("print('boom'); raise SystemExit(3)"), py("open('later','w')")])
+    job = code_job(tmp_path, remote.target)
+    folder = Jobs(tmp_path / "home").folder(job)
+    with pytest.raises(job_runner.StepError) as caught:
+        job_runner._workspace(job, folder, config, ENV)
+    log = folder / "logs" / "setup-1.log"
+    assert f"exited with 3: log {log}" in str(caught.value)
+    assert "boom" in log.read_text(encoding="utf-8")
+    assert not (folder / "worktree" / "later").exists()
+
+
+def test_a_finished_setup_is_not_run_again_on_recovery(tmp_path, remote):
+    config = with_steps(remote, [py("open('count','a').write('x')")])
+    job = code_job(tmp_path, remote.target)
+    folder = Jobs(tmp_path / "home").folder(job)
+    path, changes = job_runner._workspace(job, folder, config, ENV)
+    frozen = replace(job, workspace_state="prepared", setup_steps=changes["setup_steps"])
+    job_runner._workspace(frozen, folder, JobConfig(), ENV)  # nothing was recorded; adopted
+    assert (path / "count").read_text(encoding="utf-8") == "x"
+
+
+def test_an_unfinished_setup_resumes_from_the_frozen_steps(tmp_path, remote):
+    flag = tmp_path / "flag"
+    config = with_steps(remote, [py(f"import os; os.path.exists({str(flag)!r}) or exit(1)")])
+    job = code_job(tmp_path, remote.target)
+    folder = Jobs(tmp_path / "home").folder(job)
+    with pytest.raises(job_runner.StepError):
+        job_runner._workspace(job, folder, config, ENV)
+    flag.write_text("", encoding="utf-8")
+    frozen = replace(
+        job, workspace_state="prepared", setup_steps=config.worktree_setup_commands[IDENTITY]
+    )
+    # A config change after creation does not matter: the frozen steps run.
+    path, adopted = job_runner._workspace(frozen, folder, JobConfig(), ENV)
+    assert adopted["workspace_state"] == "active" and (folder / "logs" / "setup.done").exists()
+
+
+def test_a_long_setup_step_keeps_beating_and_a_failed_beat_kills_it(tmp_path, remote):
+    (tmp_path / "logs").mkdir()
+    path = tmp_path / "worktree"
+    path.mkdir()
+    marker = path / "alive"
+    code = f"import time; open({str(marker)!r}, 'w'); time.sleep(60)"
+    job = replace(code_job(tmp_path, remote.target), setup_steps=(py(code),))
+    beats = []
+
+    def beat() -> None:
+        beats.append(1)
+        if len(beats) == 2:
+            raise job_runner.StaleAttempt
+
+    with pytest.raises(job_runner.StaleAttempt):
+        job_workspace.run_setup(job, path, ENV, beat, 0.3)
+    assert len(beats) == 2 and marker.exists()
+    assert not (tmp_path / "logs" / job_workspace.SETUP_DONE).exists()
 
 
 # --- cleanup -------------------------------------------------------------------------------
@@ -678,11 +787,11 @@ def test_interrupted_predecessor_worktree_setup_preserves_base_on_retry(
     folder = jobs.folder(successor)
     original = job_workspace.create
 
-    def interrupted(job, path, config, env, jobs=None):
+    def interrupted(job, path, config, env, jobs=None, beat=None):
         saved = jobs.load()[job.id]
         assert saved.base == sha and saved.workspace_state == "prepared"
         if created:
-            original(job, path, config, env, jobs)
+            original(job, path, config, env, jobs, beat)
         raise RuntimeError("interrupted setup")
 
     monkeypatch.setattr(job_workspace, "create", interrupted)

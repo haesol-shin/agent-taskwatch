@@ -749,6 +749,58 @@ def test_repository_install_commands_fold_the_whole_identity_case(tmp_path):
     assert loaded == {"forge.invalid/owner/repo": ("wrapper", "{sha}")}
 
 
+@pytest.mark.parametrize(
+    "setup",
+    [
+        [],
+        {"forge.invalid/owner/repo": []},
+        {"forge.invalid/owner/repo": [{"argv": []}]},
+        {"forge.invalid/owner/repo": [{"cwd": "core"}]},
+        {"forge.invalid/owner/repo": [{"argv": ["npm", "ci"], "cwd": "/abs"}]},
+        {"forge.invalid/owner/repo": [{"argv": ["npm", "ci"], "cwd": "../out"}]},
+        {"forge.invalid/owner/repo": [{"argv": ["npm", "ci"], "cwd": "."}]},
+        {"forge.invalid/owner/repo": [{"argv": ["npm", "ci"], "env": {}}]},
+        {"forge.invalid/owner/repo": [["npm", "ci"]]},
+        {"forge.invalid/owner": [{"argv": ["npm", "ci"]}]},
+        {
+            "forge.invalid/Owner/Repo": [{"argv": ["a"]}],
+            "forge.invalid/owner/repo": [{"argv": ["b"]}],
+        },
+    ],
+)
+def test_worktree_setup_commands_reject_invalid_entries_at_load(tmp_path, setup):
+    root = tmp_path / "root"
+    assert main(["--root", str(root), "init"]) == 0
+    path = root / "taskwatch" / "jobs-config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["worktree_setup_commands"] = setup
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="worktree_setup_commands"):
+        load_job_config(root)
+
+
+def test_worktree_setup_commands_load_steps_with_a_default_folder(tmp_path):
+    root = tmp_path / "root"
+    assert main(["--root", str(root), "init"]) == 0
+    path = root / "taskwatch" / "jobs-config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    assert "worktree_setup_commands" not in config
+    config["worktree_setup_commands"] = {
+        "Forge.Invalid/Owner/Repo": [
+            {"cwd": "core", "argv": ["poetry", "install"]},
+            {"argv": ["npm", "ci"]},
+        ]
+    }
+    path.write_text(json.dumps(config), encoding="utf-8")
+    loaded = load_job_config(root).worktree_setup_commands
+    assert loaded == {
+        "forge.invalid/owner/repo": (
+            {"cwd": "core", "argv": ("poetry", "install")},
+            {"cwd": "", "argv": ("npm", "ci")},
+        )
+    }
+
+
 def test_init_omits_the_optional_install_keys(tmp_path):
     root = tmp_path / "root"
     assert main(["--root", str(root), "init"]) == 0

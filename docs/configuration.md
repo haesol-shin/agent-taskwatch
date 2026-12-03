@@ -494,6 +494,21 @@ A recognizable pinned source is an argv element that is a `git+https` or `git+ss
 
 Only the selected hook identity, expanded argv and hash are frozen for the transaction, including when the hook is disabled. Changing another repository's entry does not affect it. A change to the selected argv, including enabling or disabling it, parks as `land_hook_changed`; resume cannot adopt a replacement. Restore the frozen selection or cancel. Execution uses the job environment, noninteractive stdin, captured exit/log and an independent 300 second timeout, with no implicit shell. This is separate from L5's CI deadline.
 
+#### Worktree setup commands
+
+A new job worktree has no ignored dependency folders, so the repository's own tools (`ruff`, `eslint`, `tsc`) are missing when the worker runs its check. The optional host `jobs-config.json` key `worktree_setup_commands` is an object from repository identity (`host/owner/name`, the same canonical spelling, case folding and duplicate rule as [`install_commands`](#host-install-command)) to a nonempty list of steps. A step is an object with `argv`, a nonempty list of nonempty strings, and an optional `cwd`, a relative folder inside the worktree that defaults to its root. An absolute `cwd`, one that is `.` or contains `..`, a missing `argv` and any other key are configuration errors at load.
+
+```json
+"worktree_setup_commands": {
+  "forge.invalid/owner/app": [
+    {"cwd": "core", "argv": ["poetry", "install", "--no-interaction"]},
+    {"cwd": "frontend", "argv": ["npm", "ci"]}
+  ]
+}
+```
+
+After the worktree is created and before the worker starts, the steps of the job's repository run in order. The repository is the one `origin` names; a target without an origin that parses to a configured identity runs nothing, as does a repository without an entry (the default). Each step runs without a shell, with the job environment, no stdin and a 1800 second timeout; while a step runs the job's evidence is refreshed every third of `stall_seconds`, so a long install is not a stall. Its output goes to `logs/setup-<n>.log` in the job folder. A step that fails, times out or cannot start stops the job with its number, exit code and log path; `logs/setup.done` is written only after the last step succeeds. The selected steps are frozen on the job record when the worktree is prepared, so a later config change does not reinterpret a started job. When an interrupted or failed setup is resumed, the frozen steps run again from the first one; a worktree whose setup finished is not set up again. The [base update](#base-update) check links ignored paths of the job worktree into its tree, so it uses the same dependencies.
+
 #### Lifecycle L1 through L8
 
 The deterministic `land` step runs in the existing transient service, not a model, and emits evidence heartbeats every 15 seconds. R is the accepted result commit, T its tree, B the accepted base, M freshly fetched `origin/<default branch>`, H the publication head and S the observed squash commit.

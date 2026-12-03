@@ -163,6 +163,9 @@ class JobState:
     # The review mode the submission named, frozen with the job. Empty follows the host
     # `review_mode` as before; a named mode never falls back to the other one.
     review_mode: str = ""
+    # Code jobs: the host setup steps of the target repository, frozen when the worktree is
+    # prepared: [{"cwd", "argv"}]. Empty runs nothing.
+    setup_steps: tuple[Mapping, ...] = ()
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -209,9 +212,17 @@ class JobConfig:
     # The argv of a print review on a host whose `review_mode` is rpc; with a print host,
     # `review_command` is the print command.
     print_review_command: tuple[str, ...] | None = None
+    # Per repository identity: steps that run in a new job worktree before the worker starts.
+    worktree_setup_commands: Mapping[str, tuple[Mapping, ...]] | None = None
 
     def __post_init__(self) -> None:
-        for name in ("review_bots", "ci_before_review", "merge_method", "ci_fix_max"):
+        for name in (
+            "review_bots",
+            "ci_before_review",
+            "merge_method",
+            "ci_fix_max",
+            "worktree_setup_commands",
+        ):
             if getattr(self, name) is not None:
                 object.__setattr__(self, name, _freeze(getattr(self, name)))
 
@@ -289,6 +300,38 @@ def _install_commands(value: object) -> Mapping[str, tuple[str, ...]] | None:
             raise ValueError(f"invalid install_commands entry {key!r}: {exc}") from exc
         commands[identity] = argv
     return MappingProxyType(commands)
+
+
+def _worktree_setup_commands(value: object) -> Mapping[str, tuple[Mapping, ...]] | None:
+    from . import forge
+
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(
+            "worktree_setup_commands must be an object of repository identities to step lists"
+        )
+    commands = {}
+    for key, steps in value.items():
+        try:
+            host = key.split("/", 1)[0].lower()
+            identity = "/".join(forge.parse_origin(f"https://{key}", (host,))).lower()
+            if identity != key.lower() or identity in commands:
+                raise ValueError("noncanonical or duplicate repository identity")
+            if not isinstance(steps, list) or not steps:
+                raise ValueError("entry must be a nonempty list of steps")
+            parsed = []
+            for step in steps:
+                if not isinstance(step, dict) or set(step) - {"argv", "cwd"} or "argv" not in step:
+                    raise ValueError("a step is an object with argv and an optional cwd")
+                _strings(step["argv"], "argv", nonempty=True)
+                if "cwd" in step:
+                    _relative(step["cwd"], "cwd")
+                parsed.append({"cwd": step.get("cwd", ""), "argv": list(step["argv"])})
+        except (ValueError, forge.ForgeError) as exc:
+            raise ValueError(f"invalid worktree_setup_commands entry {key!r}: {exc}") from exc
+        commands[identity] = parsed
+    return commands
 
 
 def _review_bots(value: object) -> Mapping[str, tuple[str, ...]] | None:
@@ -424,6 +467,7 @@ def load_job_config(root: Path) -> JobConfig:
         "merge_method",
         "ci_fix_max",
         "max_checks",
+        "worktree_setup_commands",
     } != {
         "version",
         "slots",
@@ -517,6 +561,7 @@ def load_job_config(root: Path) -> JobConfig:
         ci_fix_max,
         max_checks,
         print_review_command,
+        _worktree_setup_commands(obj.get("worktree_setup_commands")),
     )
 
 
@@ -620,7 +665,7 @@ class Jobs:
             data.setdefault("max_reviews", host.max_reviews)
             data.setdefault("max_checks", host.max_checks)
             if data.get("land"):
-                identity = _origin_identity(data["target"])
+                identity = origin_identity(data["target"])
                 data.setdefault(
                     "ci_before_review", bool((host.ci_before_review or {}).get(identity, False))
                 )
@@ -1086,8 +1131,10 @@ def _flow_fields(data: dict) -> None:
         _ci_fix_max(data["ci_fix_max"])
 
 
-def _origin_identity(target: str) -> str:
-    """The canonical identity of the target's origin, or empty when it cannot be read."""
+def origin_identity(target: str, hosts: tuple[str, ...] = ()) -> str:
+    """The canonical identity of the target's origin, or empty when it cannot be read.
+
+    `hosts` are the extra hosts the caller allows besides github.com."""
     from . import forge
 
     try:
@@ -1100,7 +1147,7 @@ def _origin_identity(target: str) -> str:
         )
         if proc.returncode:
             return ""
-        host, owner, name = forge.parse_origin(proc.stdout.removesuffix("\n"))
+        host, owner, name = forge.parse_origin(proc.stdout.removesuffix("\n"), hosts)
         return f"{host}/{owner}/{name}".lower()
     except (OSError, subprocess.SubprocessError, ValueError, forge.ForgeError):
         return ""
