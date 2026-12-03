@@ -15,6 +15,7 @@ A turn runs when a prompt arrives (the Nth prompt over all processes takes turn 
   no_agent_start, no_settle: skip that frame / never settle
   status: prompt_result status (default completed)
   sleep: seconds to wait before finishing the turn
+  pulse: {count, every}: after the sleep, a progress frame every `every` seconds, `count` times
   notice: emit a session-persistence error notice; oversize: emit a frame over the limit
   error: prompt_result error object, for example a quota failure with status "failed"
   (scenario) exit_code: exit code after stdin closes
@@ -200,6 +201,10 @@ def prompt(cmd: dict) -> None:
             record_prompt(cmd["message"])
         os._exit(3)
     time.sleep(turn.get("sleep", 0))
+    pulse = turn.get("pulse")
+    for _ in range(pulse["count"] if pulse else 0):
+        time.sleep(pulse["every"])
+        emit({"type": "message_end", "message": {"role": "user", "content": []}})
     for rel, text in turn.get("writes", {}).items():
         if turn.get("require_write_grants") and not Path(rel).resolve().is_relative_to(Path.cwd()):
             grants = re.findall(r"^- `([^`]+)`$", cmd["message"], re.MULTILINE)

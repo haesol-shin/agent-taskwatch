@@ -47,7 +47,7 @@ from .fingerprint import (
     uncommitted_changes,
 )
 from .job_env import job_environment
-from .job_rpc import RpcAborted, RpcClient, RpcError
+from .job_rpc import PROGRESS_FRAMES, RpcAborted, RpcClient, RpcError
 from .job_types import declares_choices, job_type_label
 from .jobs import (
     LANGUAGE_NAMES,
@@ -74,7 +74,6 @@ CHECK_SLOT_POLL = 0.1
 _EVENTS = frozenset(
     {"agent_start", "agent_end", "prompt_result", "session_settled", "subagent_lifecycle"}
 )
-_PROGRESS_FRAMES = frozenset({"message_end", "tool_execution_end", "turn_end", "subagent_progress"})
 _EVENT_FIELDS = (
     "id",
     "sessionFile",
@@ -1108,7 +1107,7 @@ class Recorder:
             source = frame.get("payload") if isinstance(frame.get("payload"), dict) else frame
             summary = {k: source[k] for k in _EVENT_FIELDS if k in source}
             self._write({"type": kind, **summary})
-        elif kind in _PROGRESS_FRAMES and now - self._last >= EVIDENCE_EVERY:
+        elif kind in PROGRESS_FRAMES and now - self._last >= EVIDENCE_EVERY:
             self._write(None)
         else:
             return

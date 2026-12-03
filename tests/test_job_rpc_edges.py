@@ -5,7 +5,7 @@ from email.utils import format_datetime
 
 import pytest
 
-from taskwatch.job_rpc import RpcClient, RpcError, _accept_result
+from taskwatch.job_rpc import RpcClient, RpcError, RpcTimeout, _accept_result
 
 PEER = r"""
 import base64, json, sys
@@ -177,3 +177,53 @@ def test_only_a_terminal_429_is_a_rate_limit(status, message):
 def test_a_rate_limit_diagnostic_hides_credentials():
     error = limit_of("429 Authorization: Bearer abcdef0123456789 retry-after-ms=1000")
     assert "abcdef0123456789" not in str(error) and "retry-after-ms=1000" in str(error)
+
+
+def _fake_client(tmp_path, monkeypatch, turn):
+    import json
+    from pathlib import Path
+
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps({"turns": [turn]}), encoding="utf-8")
+    monkeypatch.setenv("FAKE_OMP_SCENARIO", str(scenario))
+    monkeypatch.setenv("FAKE_OMP_STATE", str(tmp_path / "state"))
+    fake = Path(__file__).with_name("fake_omp.py")
+    client = RpcClient([sys.executable, str(fake)], tmp_path)
+    client.start(10)
+    return client
+
+
+def test_progress_frames_keep_a_session_past_the_idle_limit(tmp_path, monkeypatch):
+    turn = {"pulse": {"count": 8, "every": 0.25}}
+    with _fake_client(tmp_path, monkeypatch, turn) as rpc:
+        started = time.monotonic()
+        rpc.prompt_and_wait("go", 1.0)
+        assert time.monotonic() - started > 1.5
+
+
+def test_a_silent_session_times_out_at_the_idle_limit(tmp_path, monkeypatch):
+    with _fake_client(tmp_path, monkeypatch, {"sleep": 30}) as rpc:
+        started = time.monotonic()
+        with pytest.raises(RpcTimeout, match="result"):
+            rpc.prompt_and_wait("go", 1.0)
+        assert time.monotonic() - started < 5
+
+
+def test_the_cap_ends_a_session_that_keeps_sending_frames(tmp_path, monkeypatch):
+    turn = {"pulse": {"count": 40, "every": 0.1}}
+    with _fake_client(tmp_path, monkeypatch, turn) as rpc:
+        started = time.monotonic()
+        with pytest.raises(RpcTimeout):
+            rpc.prompt_and_wait("go", 1.0, cap=1.0)
+        assert 0.9 < time.monotonic() - started < 3
+
+
+def test_settle_waits_follow_the_moved_deadline(tmp_path, monkeypatch):
+    # The turn ends at its last frame, then never settles: the wait started after the frames
+    # must run its full idle limit from the last frame, not from the prompt.
+    turn = {"pulse": {"count": 6, "every": 0.25}, "no_settle": True}
+    with _fake_client(tmp_path, monkeypatch, turn) as rpc:
+        started = time.monotonic()
+        with pytest.raises(RpcTimeout):
+            rpc.prompt_and_wait("go", 1.0)
+        assert time.monotonic() - started > 2.3
