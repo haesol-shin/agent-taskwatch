@@ -1051,6 +1051,41 @@ class GitHub:
         if identity.lower() != f"{repo.owner}/{repo.name}".lower():
             raise Mismatch("workflow repository differs")
 
+    def failed_jobs(self, repo: Repository, run_id: int, head_sha: str) -> list[dict]:
+        """The failed jobs of one Actions run on `head_sha`: id, name, URL and failed step."""
+        run_id = _int(run_id)
+        rows = self._rows(
+            repo,
+            f"{self._path(repo)}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+            "jobs",
+        )
+        failed = []
+        for row in rows:
+            if (
+                _int(row.get("run_id")) != run_id
+                or _sha(row.get("head_sha")) != head_sha
+                or row.get("conclusion") != "failure"
+            ):
+                continue
+            steps = [_object(step) for step in _list(row.get("steps"))]
+            bad = (s for s in steps if s.get("conclusion") == "failure")
+            step = _text(next(bad, {}).get("name"))
+            failed.append(
+                {
+                    "id": _int(row.get("id")),
+                    "name": _text(row.get("name")),
+                    "url": _text(row.get("html_url")),
+                    "step": step,
+                }
+            )
+        return failed
+
+    def job_log_tail(self, repo: Repository, job_id: int, lines: int) -> str:
+        """The last `lines` lines of one Actions job log; `gh api` follows the log redirect."""
+        endpoint = f"{self._path(repo)}/actions/jobs/{_int(job_id)}/logs"
+        raw = self._command(["gh", "api", "--hostname", repo.host, "--method", "GET", endpoint])
+        return "\n".join(raw.splitlines()[-lines:])
+
     def rerun_failed_run(self, repo: Repository, run_id: int, head_sha: str) -> None:
         """Issue one failed-job rerun; the caller observes the saved run/attempt afterward."""
         run_id = _int(run_id)

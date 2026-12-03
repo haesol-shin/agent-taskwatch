@@ -3947,6 +3947,107 @@ def test_ci_fix_and_review_budgets_are_kept_apart(make):
         assert len(lab.land()["returns"]) == 1
 
 
+def _ci_fix_round(lab, evidence, jobs, tail):
+    """Route one CI fix round with fake forge reads; returns the fix prompt and the event."""
+    from taskwatch.job_runner import _fix_reason
+
+    lab.accept()
+    job = lab.put("land")
+    head = git(lab.tree, "rev-parse", "HEAD")
+    with (lab.repo / ".git" / "HEAD").open() as lock:
+        ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+        tx = job_land.Transaction(ctx, lock.fileno())
+        tx.state = {
+            **job.land_state,
+            "pr": {"number": 17, "url": "https://github.com/sample/project/pull/17"},
+            "H": head,
+            "ci_evidence": evidence,
+        }
+        tx.repo = SimpleNamespace(host="github.com", owner="sample", name="project")
+        tx.api.failed_jobs = jobs
+        tx.api.job_log_tail = tail
+        with pytest.raises(job_land.Routed):
+            tx.return_for_ci_fix("draft", "registered CI is not successful")
+    routed = lab.get()
+    event = [e for e in routed.events if e.get("type") == "ci_fix"][0]
+    return _fix_reason(routed), event
+
+
+def _evidence(kind, name, conclusion, run_id=None, workflow=None, ident=1):
+    return {
+        "kind": kind,
+        "id": ident,
+        "name": name,
+        "workflow": workflow,
+        "conclusion": conclusion,
+        "run_id": run_id,
+    }
+
+
+def test_a_ci_fix_event_names_the_failing_checks_and_saves_the_log_tail(make):
+    lab = make(ci_fix_max=1)
+    evidence = [
+        _evidence("run", "CI", "failure", workflow=".github/workflows/ci.yml", ident=501),
+        _evidence("check", "lint", "success", run_id=501, ident=2),
+        _evidence("check", "tests", "failure", run_id=501, ident=3),
+    ]
+    reads = []
+
+    def tail(repo, job_id, lines):
+        reads.append((job_id, lines))
+        return "line\nAssertionError: boom"
+
+    prompt, event = _ci_fix_round(
+        lab,
+        evidence,
+        lambda repo, run_id, head: [
+            {"id": 77, "name": "tests", "url": "https://ci.invalid/job/77", "step": "Run tests"}
+        ],
+        tail,
+    )
+    assert [f["name"] for f in event["ci_failures"]] == ["CI", "tests"]
+    (log,) = event["ci_logs"]
+    assert (log["run_id"], log["step"]) == (501, "Run tests")
+    assert reads == [(77, 80)]
+    assert Path(log["path"]).read_text(encoding="utf-8").endswith("AssertionError: boom\n")
+    assert Path(log["path"]).name == "ci-fix-1-77.log"
+    assert "Failing checks:" in prompt and "- tests (failure, run 501)" in prompt
+    assert "failed step: Run tests" in prompt and log["path"] in prompt
+
+
+def test_a_ci_fix_round_starts_when_the_log_read_times_out(make):
+    lab = make(ci_fix_max=1)
+    evidence = [_evidence("run", "CI", "failure", workflow="ci.yml", ident=501)]
+
+    def tail(repo, job_id, lines):
+        raise job_land.forge.Pending("command timed out; output withheld")
+
+    prompt, event = _ci_fix_round(
+        lab,
+        evidence,
+        lambda repo, run_id, head: [{"id": 77, "name": "tests", "url": "", "step": "Run tests"}],
+        tail,
+    )
+    (log,) = event["ci_logs"]
+    assert "path" not in log and log["error"] == "log could not be read"
+    assert not list((lab.folder() / "logs").glob("ci-fix-*"))
+    assert "log could not be read" in prompt and "failed step: Run tests" in prompt
+
+
+def test_a_ci_fix_for_a_failing_status_lists_the_name_without_a_log(make):
+    lab = make(ci_fix_max=1)
+
+    def never(*args):
+        raise AssertionError("no Actions run to read")
+
+    prompt, event = _ci_fix_round(
+        lab, [_evidence("status", "ci/external", "failure")], never, never
+    )
+    assert not event["ci_logs"]
+    assert "- ci/external (failure)" in prompt
+    assert "No Actions job log is available" in prompt
+
+
 def test_an_interrupted_ci_fix_return_writes_nothing(make):
     from taskwatch.job_runner import StaleAttempt
 

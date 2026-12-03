@@ -126,6 +126,13 @@ def green_changed(saved, current):
 POST_MERGE_GRACE = 15
 
 
+# Bounds of the evidence a CI fix round carries to the worker.
+CI_FIX_CHECKS = 10
+CI_FIX_RUNS = 3
+CI_FIX_JOBS = 3
+CI_FIX_LOG_LINES = 80
+
+
 class Boundary(forge.GitHub):
     def __init__(self, transaction):
         super().__init__(
@@ -610,8 +617,10 @@ class Transaction:
             or not self.state.get("pr")
         ):
             return False
-        self.reset_ci_window()
         record = self.return_record("ci_failed", message, phase)
+        # Before the window reset, which clears the observed evidence.
+        failures, logs = self.ci_failure_detail(record["round"])
+        self.reset_ci_window()
         state = {**self.state, "returns": [*self.state.get("returns", ()), record]}
         if not _cas(
             self.ctx.jobs,
@@ -631,12 +640,51 @@ class Transaction:
                     round=record["round"],
                     phase=phase,
                     message=message,
+                    ci_failures=failures,
+                    ci_logs=logs,
                 ),
             },
         ):
             raise StaleAttempt
         self.state = state
         raise Routed
+
+    def ci_failure_detail(self, round_no):
+        """The failing checks of the saved CI evidence and the log tails of failed Actions jobs.
+
+        A read that fails is recorded and never blocks the fix round: the worker is told the
+        log is missing instead of the round being lost.
+        """
+        failing = [
+            e
+            for e in self.state.get("ci_evidence", ())
+            if e.get("conclusion") is not None and e["conclusion"] not in forge.PASSING_CONCLUSIONS
+        ]
+        failures = [
+            {k: e.get(k) for k in ("kind", "name", "workflow", "conclusion", "run_id")}
+            for e in failing[:CI_FIX_CHECKS]
+        ]
+        runs = [e["id"] for e in failing if e["kind"] == "run" and e["conclusion"] == "failure"]
+        logs = []
+        for run_id in runs[:CI_FIX_RUNS]:
+            try:
+                jobs = self.api.failed_jobs(self.repo, run_id, self.state["H"])
+            except forge.ForgeError:
+                logs.append({"run_id": run_id, "error": "failed jobs could not be read"})
+                continue
+            logs.extend(self.save_job_log(round_no, run_id, job) for job in jobs[:CI_FIX_JOBS])
+        return failures, logs
+
+    def save_job_log(self, round_no, run_id, job):
+        entry = {"run_id": run_id, "job": job["name"], "step": job["step"], "url": job["url"]}
+        path = self.ctx.folder / "logs" / f"ci-fix-{round_no}-{job['id']}.log"
+        try:
+            tail = self.api.job_log_tail(self.repo, job["id"], CI_FIX_LOG_LINES)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(tail + "\n", encoding="utf-8")
+        except (forge.ForgeError, OSError):
+            return {**entry, "error": "log could not be read"}
+        return {**entry, "path": str(path)}
 
     def resume_fix(self):
         """Whether a stop may send the resumed job back to the worker on the same branch.
