@@ -1973,14 +1973,18 @@ class Transaction:
         self.save(tree_verified=True, phase="verified")
 
     def post_merge_ci(self):
-        """Require the merged commit's own push CI before installation, bounded like PR CI.
+        """Observe the merged commit's own push CI; it blocks only when an install follows.
 
         Only a default-branch push run for S proves the merged work was built. Absence means
         no push workflow only when the observation at the end of the registration grace still
-        has no run, so a run that registers inside the grace is judged, never skipped.
+        has no run, so a run that registers inside the grace is judged, never skipped. With
+        install disabled nothing is protected and the merge cannot be undone, so the result
+        (`success`, `none`, `failed`, `unfinished`) is recorded and landing goes on.
         """
         saved = self.state.get("post_merge_ci", {})
-        if saved.get("status") in {"success", "none"}:
+        blocking = self.state["install"]["status"] != "disabled"
+        done = {"success", "none"} if blocking else {"success", "none", "failed", "unfinished"}
+        if saved.get("status") in done:
             return
         sha, apps = self.state["S"], tuple(self.state.get("bot", {}).get("apps", ()))
         entry = resume_entry(self.current())
@@ -2009,8 +2013,10 @@ class Transaction:
                     continue
                 self.save(post_merge_ci={**saved, "status": "none"}, phase="post_merge_ci")
                 return
+            problems = post_merge_problems(saved["evidence"])
+            late = time.time() >= saved["deadline"]
             if evidence.state == "success":
-                if time.time() >= saved["deadline"]:
+                if late and blocking:
                     raise LandStop(
                         "land_post_merge_failed",
                         f"post-merge CI for {sha} finished after the deadline",
@@ -2018,18 +2024,21 @@ class Transaction:
                 self.save(post_merge_ci={**saved, "status": "success"}, phase="post_merge_ci")
                 return
             if evidence.state in {"failed", "missing"}:
-                self.save(post_merge_ci={**saved, "status": "failed"})
-                raise LandStop(
-                    "land_post_merge_failed",
-                    f"post-merge CI for {sha} is not green: "
-                    + post_merge_problems(saved["evidence"]),
-                )
-            if time.time() >= saved["deadline"]:
-                raise LandStop(
-                    "land_post_merge_failed",
-                    f"post-merge CI for {sha} did not finish before the deadline: "
-                    + post_merge_problems(saved["evidence"]),
-                )
+                self.save(post_merge_ci={**saved, "status": "failed"}, phase="post_merge_ci")
+                if blocking:
+                    raise LandStop(
+                        "land_post_merge_failed",
+                        f"post-merge CI for {sha} is not green: " + problems,
+                    )
+                return
+            if late:
+                if blocking:
+                    raise LandStop(
+                        "land_post_merge_failed",
+                        f"post-merge CI for {sha} did not finish before the deadline: " + problems,
+                    )
+                self.save(post_merge_ci={**saved, "status": "unfinished"}, phase="post_merge_ci")
+                return
             self.save(post_merge_ci=saved)
             self.wait(min(20, max(0, saved["deadline"] - time.time())))
 

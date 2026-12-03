@@ -1922,6 +1922,50 @@ def test_no_push_workflow_on_the_default_branch_records_none(make):
     assert len(lab.hook_calls()) == 1 and state["install"]["status"] == "succeeded"
 
 
+def test_install_disabled_records_a_failed_push_run_and_the_card_names_it(make):
+    lab = make(install=None)
+    lab.accept()
+    lab.edit(ci=[ci([run_row(), push_run(id=62, conclusion="failure")])])
+    lab.finish()
+    state = lab.land()
+    assert state["post_merge_ci"]["status"] == "failed"
+    assert state["verified"]["post_merge_ci"] == "failed"
+    assert state["verified"]["install"] == "disabled"
+    assert len(lab.cards()) == 1
+    text = lab.cards()[0]["text"]
+    assert "Post-merge CI\n- failed, CI failure" in text
+
+
+def test_install_disabled_records_an_unfinished_push_run_at_the_deadline(make):
+    lab = make(window=2, install=None)
+    lab.accept()
+    lab.edit(ci=[ci([run_row(), push_run(status="in_progress", conclusion=None)])])
+    lab.finish()
+    assert lab.land()["verified"]["post_merge_ci"] == "unfinished"
+    assert "Post-merge CI\n- unfinished, CI in_progress" in lab.cards()[0]["text"]
+
+
+def test_install_disabled_without_a_push_run_records_none(make):
+    lab = make(install=None)
+    lab.accept()
+    lab.edit(ci=[ci([run_row()])])
+    lab.finish()
+    assert lab.land()["verified"]["post_merge_ci"] == "none"
+    assert "Post-merge CI\n- none" in lab.cards()[0]["text"]
+
+
+def test_install_enabled_ignores_a_failed_run_of_another_event(make):
+    lab = make()
+    lab.accept()
+    scheduled = {**push_run(id=63, conclusion="failure"), "event": "schedule"}
+    lab.edit(ci=[ci([run_row(), push_run(), scheduled])])
+    lab.finish()
+    state = lab.land()
+    assert state["post_merge_ci"]["status"] == "success"
+    assert [e["id"] for e in state["post_merge_ci"]["evidence"]] == [61]
+    assert len(lab.hook_calls()) == 1
+
+
 def test_a_run_registered_inside_the_grace_is_judged_before_install(make):
     lab = make(window=4)
     lab.accept()
@@ -1952,6 +1996,7 @@ def test_a_record_read_that_outlasts_the_grace_sleeps_no_negative_length(monkeyp
     transaction = object.__new__(job_land.Transaction)
     transaction.state = {
         "S": "a" * 40,
+        "install": {"status": "succeeded"},
         "post_merge_ci": {
             "status": "observing",
             "sha": "a" * 40,

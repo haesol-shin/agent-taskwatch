@@ -905,6 +905,23 @@ def test_merged_ci_counts_only_default_branch_push_runs(forge):
     assert [(e.kind, e.id) for e in observed.evidence] == [("run", 61)]
 
 
+def test_merged_ci_ignores_optional_checks_and_statuses_of_other_suites(forge):
+    merge = SQUASH_SHA
+    forge.data["head"] = merge
+    push = run(merge, id=61)
+    push.update(pull_requests=[], event="push", head_branch="main")
+    own = check(merge, id=32, name="build")
+    own["check_suite"] = {"id": 51}
+    other = check(merge, id=33, name="Analyze", conclusion="failure")
+    forge.data["runs"] = [[push]]
+    forge.data["checks"] = [[own, other]]
+    forge.data["statuses"] = [[{"id": 9, "context": "upload", "state": "failure"}]]
+    forge.save()
+    observed = forge.client.inspect_merged_ci(forge.repo, merge)
+    assert observed.state == "success"
+    assert sorted((e.kind, e.id) for e in observed.evidence) == [("check", 32), ("run", 61)]
+
+
 def test_merged_ci_without_a_push_run_has_no_evidence(forge):
     forge.data["head"] = SQUASH_SHA
     forge.data["runs"] = [[run(SQUASH_SHA)]]
