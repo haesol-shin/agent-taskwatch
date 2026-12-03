@@ -5,6 +5,7 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 ## [Unreleased]
 
 ### Added
+- A submission can name `review_mode` (`rpc` or `print`) so a host that keeps the omp RPC review sends chosen jobs to a print reviewer, which the new optional host `print_review_command` supplies. A job that names no mode follows the host setting as before, and a print job without a command never falls back to RPC ([reviewer other than omp](docs/configuration.md#reviewer-other-than-omp)).
 - A submission can name `worker_mode` (`rpc` or `print`) so one host keeps omp RPC as the default and sends chosen jobs to its print worker. A job that names no mode follows the host setting as before ([worker execution](docs/configuration.md#worker-execution)).
 
 ### Changed

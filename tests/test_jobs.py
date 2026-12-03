@@ -1635,3 +1635,56 @@ def test_a_print_job_cannot_carry_a_worker_role_but_an_rpc_job_on_a_print_host_c
         jobs.submit(_code_payload(tmp_path, "msg:2", worker_role="@strong"))
     job = jobs.submit(_code_payload(tmp_path, "msg:3", worker_mode="rpc", worker_role="@strong"))
     assert (job.worker_mode, job.worker_role) == ("rpc", "@strong")
+
+
+def test_submission_freezes_a_print_review_job_on_an_rpc_host(tmp_path):
+    root = tmp_path / "root"
+    path = host_config(root, print_review_command=["reviewer.invalid", "{review}"])
+    jobs = Jobs(root)
+    printed = jobs.submit(_code_payload(tmp_path, "msg:1", review_mode="print"), 10)
+    follows = jobs.submit(_code_payload(tmp_path, "msg:2"), 20)
+    assert (printed.review_mode, follows.review_mode) == ("print", "")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("print_review_command")
+    data.update(review_mode="print", review_command=["host.invalid"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    rpc = jobs.submit(_code_payload(tmp_path, "msg:3", review_mode="rpc"), 30)
+    assert jobs.load()[printed.id].review_mode == "print"
+    assert rpc.review_mode == "rpc"
+
+
+def test_submission_refuses_print_review_without_a_host_command_and_stores_nothing(tmp_path):
+    root = tmp_path / "root"
+    host_config(root, review_command=["rpc-reviewer.invalid"])
+    jobs = Jobs(root)
+    with pytest.raises(ValueError, match="review_mode print needs host print_review_command"):
+        jobs.submit(_code_payload(tmp_path, "msg:1", review_mode="print"))
+    assert jobs.load() == {}
+
+
+@pytest.mark.parametrize("mode", ["fast", "", None, 1, ["print"]])
+def test_submission_rejects_an_unknown_review_mode(tmp_path, mode):
+    root = tmp_path / "root"
+    host_config(root, print_review_command=["reviewer.invalid"])
+    jobs = Jobs(root)
+    with pytest.raises(ValueError, match="review_mode must be one of"):
+        jobs.submit(_code_payload(tmp_path, "msg:1", review_mode=mode))
+    assert jobs.load() == {}
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ({"print_review_command": []}, "print_review_command"),
+        ({"print_review_command": [""]}, "print_review_command"),
+        (
+            {"review_mode": "print", "review_command": ["a"], "print_review_command": ["b"]},
+            "print_review_command needs a host review_mode rpc",
+        ),
+    ],
+)
+def test_the_host_print_review_command_is_validated(tmp_path, extra, message):
+    root = tmp_path / "root"
+    host_config(root, **extra)
+    with pytest.raises(ValueError, match=message):
+        load_job_config(root)

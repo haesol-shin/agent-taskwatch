@@ -24,7 +24,7 @@ from taskwatch.executor import (
 from taskwatch.jobs import load_job_config
 from taskwatch.review_docs import docs_dir
 from tests.test_job_delivery import write_config
-from tests.test_job_runner import Env, work_turn
+from tests.test_job_runner import PASS, Env, work_turn
 
 SCHEMA = json.loads((docs_dir("launch") / review_print.SCHEMA_NAME).read_text(encoding="utf-8"))
 ANSWER = {
@@ -426,6 +426,80 @@ def test_429_before_incomplete_execution_does_not_refund_a_review(env, failure):
     assert ("stdin" if failure == "feed-closed" else "deadline") in job.error
     stderr = env.folder() / "logs" / f"review-a{job.attempt}.stderr"
     assert "HTTP 429" in stderr.read_text()
+
+
+# --- the mode a job names -----------------------------------------------------------------------
+
+
+def _reviewer(env: Env, *extra: str) -> tuple[str, ...]:
+    (env.tmp / "reply.txt").write_text(answer(), encoding="utf-8")
+    script = f"cat > {env.tmp}/stdin.txt; cat {env.tmp}/reply.txt"
+    return ("sh", "-c", script, "sh", *extra)
+
+
+def _sessions(env: Env) -> list[dict]:
+    """The sessions the fake omp opened; none when it never ran."""
+    if not (env.state / "log.jsonl").exists():
+        return []
+    return [x for x in env.log() if x.get("type") == "open_session"]
+
+
+def _launches(env: Env) -> list[dict]:
+    return [e for e in env.get().events if e.get("type") == "review_launch"]
+
+
+def test_a_print_job_on_an_rpc_host_uses_the_print_command_and_records_it(env):
+    command = _reviewer(env, "marker")
+    env.config = replace(env.config, review_command=("rpc-reviewer",), print_review_command=command)
+    env.scenario([])
+    env.to_review()
+    assert env.run("review", review_mode="print") == 0
+    job = env.get()
+    assert (job.stage, job.reviews[-1]["ok"]) == ("deliver_pending", True)
+    assert "Verdict schema" in (env.tmp / "stdin.txt").read_text(encoding="utf-8")
+    assert _sessions(env) == []
+    (launch,) = _launches(env)
+    assert (launch["mode"], tuple(launch["argv"])) == ("print", command)
+
+
+def test_an_rpc_job_on_a_print_host_uses_omp_not_the_print_command(env):
+    env.config = replace(
+        env.config, review_mode="print", review_command=_reviewer(env, "never-run")
+    )
+    env.scenario([{"reply": PASS}])
+    env.to_review()
+    assert env.run("review", review_mode="rpc") == 0
+    assert not (env.tmp / "stdin.txt").exists()
+    (launch,) = _launches(env)
+    assert launch["mode"] == "rpc"
+    assert tuple(launch["argv"]) == (*env.config.omp_command, "--mode", "rpc", "--no-ui")
+    assert _sessions(env)
+
+
+def test_a_job_without_the_field_follows_the_host_mode(env):
+    env.config = replace(env.config, print_review_command=_reviewer(env, "unused"))
+    env.scenario([{"reply": PASS}])
+    env.to_review()
+    assert env.run("review") == 0
+    assert env.get().review_mode == ""
+    assert not (env.tmp / "stdin.txt").exists()
+    assert _launches(env)[0]["mode"] == "rpc"
+    env.config = replace(env.config, review_mode="print", print_review_command=None)
+    env.config = replace(env.config, review_command=_reviewer(env, "host"))
+    env.to_review()
+    assert env.run("review") == 0
+    assert (env.tmp / "stdin.txt").is_file()
+    assert _launches(env)[-1]["mode"] == "print"
+
+
+def test_a_frozen_print_job_without_a_command_fails_and_never_runs_rpc(env):
+    env.scenario([{"reply": PASS}])
+    env.to_review()
+    assert env.run("review", review_mode="print") == 1
+    job = env.get()
+    assert "print review command" in job.error and "never falls back to rpc" in job.error
+    assert not job.reviews and _launches(env) == []
+    assert _sessions(env) == []
 
 
 # --- config ----------------------------------------------------------------------------------

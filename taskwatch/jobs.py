@@ -160,6 +160,9 @@ class JobState:
     # The worker mode the submission named, frozen with the job. Empty follows the host
     # `worker_mode` as before; a named mode never falls back to the other one.
     worker_mode: str = ""
+    # The review mode the submission named, frozen with the job. Empty follows the host
+    # `review_mode` as before; a named mode never falls back to the other one.
+    review_mode: str = ""
 
     def __post_init__(self) -> None:
         for item in fields(self):
@@ -203,6 +206,9 @@ class JobConfig:
     merge_method: Mapping[str, str] | None = None
     ci_fix_max: Mapping[str, int] | None = None
     max_checks: int = DEFAULT_MAX_CHECKS  # check steps per cycle, the first included
+    # The argv of a print review on a host whose `review_mode` is rpc; with a print host,
+    # `review_command` is the print command.
+    print_review_command: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         for name in ("review_bots", "ci_before_review", "merge_method", "ci_fix_max"):
@@ -223,6 +229,15 @@ def _review_mode(obj: dict) -> str:
     if mode == "print" and "review_command" not in obj:
         raise ValueError("review_mode print needs review_command")
     return mode
+
+
+def _print_review_command(obj: dict, review_mode: str) -> tuple[str, ...] | None:
+    if "print_review_command" not in obj:
+        return None
+    _strings(obj["print_review_command"], "print_review_command", nonempty=True)
+    if review_mode == "print":
+        raise ValueError("print_review_command needs a host review_mode rpc; use review_command")
+    return tuple(obj["print_review_command"])
 
 
 def _max_reviews(value: object) -> int:
@@ -387,6 +402,7 @@ def load_job_config(root: Path) -> JobConfig:
     obj = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(obj, dict) or set(obj) - {
         "review_command",
+        "print_review_command",
         "env",
         "branch_prefix",
         "commit_rules",
@@ -450,6 +466,7 @@ def load_job_config(root: Path) -> JobConfig:
     if "language" in obj and language not in LANGUAGES:
         raise ValueError(f"language must be one of: {', '.join(LANGUAGES)}")
     review_mode = _review_mode(obj)
+    print_review_command = _print_review_command(obj, review_mode)
     max_reviews = _max_reviews(obj["max_reviews"]) if "max_reviews" in obj else DEFAULT_MAX_REVIEWS
     install = _install_command(obj.get("install_command"))
     private_tmp = obj.get("private_tmp", True)
@@ -499,6 +516,7 @@ def load_job_config(root: Path) -> JobConfig:
         merge_method,
         ci_fix_max,
         max_checks,
+        print_review_command,
     )
 
 
@@ -609,6 +627,7 @@ class Jobs:
                 data.setdefault("merge_method", (host.merge_method or {}).get(identity, "squash"))
                 data.setdefault("ci_fix_max", (host.ci_fix_max or {}).get(identity, 2))
             _worker_mode_allowed(data, host)
+            _review_mode_allowed(data, host)
             _worker_role_allowed(data, host)
             _resolve_receipt_tokens(data, existing, host.branch_prefix)
             _public_text_base(data, existing)
@@ -707,6 +726,7 @@ _AMEND_SCOPE = frozenset(
         "max_reviews",
         "worker_role",
         "worker_mode",
+        "review_mode",
     }
 )
 _AMEND_STAGES = frozenset({"queued", "approval_wait", "work", "check", "review", "fix", "land"})
@@ -964,6 +984,7 @@ _OPTIONAL_FIELDS = {
     "spec_mode",
     "worker_role",
     "worker_mode",
+    "review_mode",
     "ci_before_review",
     "merge_method",
     "ci_fix_max",
@@ -1175,6 +1196,8 @@ def _worker_fields(data: dict, review_only: bool) -> None:
         _worker_role_field(data, review_only)
     if "worker_mode" in data:
         _worker_mode_field(data, review_only)
+    if "review_mode" in data:
+        _review_mode_field(data)
 
 
 def _worker_mode_field(data: dict, review_only: bool) -> None:
@@ -1192,6 +1215,29 @@ def _worker_mode_allowed(data: dict, host: JobConfig) -> None:
     """A print job needs the host's `worker_command`; nothing is stored without it."""
     if data.get("worker_mode") == "print" and host.worker_command is None:
         raise ValueError("worker_mode print needs host worker_command")
+
+
+def _review_mode_field(data: dict) -> None:
+    if data["review_mode"] not in REVIEW_MODES:
+        raise ValueError(f"review_mode must be one of: {', '.join(REVIEW_MODES)}")
+
+
+def effective_review_mode(job: JobState, host: JobConfig) -> str:
+    return job.review_mode or host.review_mode
+
+
+def review_command(host: JobConfig, mode: str) -> tuple[str, ...] | None:
+    """The command the review step of `mode` launches; None means `omp_command` (rpc only).
+    On a print host `review_command` is a print argv, so an rpc job there uses `omp_command`."""
+    if mode == "print":
+        return host.review_command if host.review_mode == "print" else host.print_review_command
+    return host.review_command if host.review_mode == "rpc" else None
+
+
+def _review_mode_allowed(data: dict, host: JobConfig) -> None:
+    """A print review needs a host print command; nothing is stored without it."""
+    if data.get("review_mode") == "print" and review_command(host, "print") is None:
+        raise ValueError("review_mode print needs host print_review_command")
 
 
 def _worker_role_allowed(data: dict, host: JobConfig) -> None:
@@ -1555,6 +1601,12 @@ def _validate_budget(job: dict) -> None:
         raise RecordError("jobs.jsonl: invalid retry_not_before")
 
 
+def _validate_modes(job: dict) -> None:
+    for key in ("worker_mode", "review_mode"):
+        if job.get(key, "") not in ("", "rpc", "print"):
+            raise RecordError(f"jobs.jsonl: invalid {key}")
+
+
 def _validate_controls(job: dict) -> None:
     for key in ("approval_required", "stall_suspected"):
         if type(job.get(key)) is not bool:
@@ -1582,8 +1634,7 @@ def _validate_controls(job: dict) -> None:
     role = job.get("worker_role", "")
     if not isinstance(role, str) or (role and not WORKER_ROLE.fullmatch(role)):
         raise RecordError("jobs.jsonl: invalid worker_role")
-    if job.get("worker_mode", "") not in ("", "rpc", "print"):
-        raise RecordError("jobs.jsonl: invalid worker_mode")
+    _validate_modes(job)
     if job["resume_stage"] not in STAGES:
         raise RecordError("jobs.jsonl: invalid resume stage")
     if type(job.get("expected_wait_seconds")) is not int or job["expected_wait_seconds"] < 0:
