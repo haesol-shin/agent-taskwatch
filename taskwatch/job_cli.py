@@ -390,6 +390,7 @@ def _init(root: Path, unit_dir: Path | None) -> dict:
     config = directory / "jobs-config.json"
     data = {"version": 1, **asdict(JobConfig())}
     data.pop("review_command")
+    data.pop("print_review_command")
     data.pop("env")
     data.pop("bullet_one_line")
     data.pop("language")

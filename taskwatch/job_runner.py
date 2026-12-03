@@ -56,8 +56,10 @@ from .jobs import (
     JobConfig,
     Jobs,
     JobState,
+    effective_review_mode,
     follow_links,
     progress_fingerprint,
+    review_command,
 )
 from .rate_limit import RateLimit, print_rate_limit, scrub
 
@@ -1071,7 +1073,7 @@ def _review_message(
     lines += [f"Review input: {p}" for p in job.inputs.get("review", [])]
     lines += choices.defaults_lines(ctx.jobs.state.root, job)
     lines += _predecessor_lines(ctx)
-    if ctx.config.review_mode == "print":
+    if _review_mode(ctx) == "print":
         lines += [f"Verdict schema: {_schema_path(ctx)}", "", _layer("taskwatch-print.md")]
     else:
         lines += ["", _layer("taskwatch.md")]
@@ -1153,12 +1155,25 @@ def _schema_path(ctx: Ctx) -> Path:
     return ctx.folder / review_print.SCHEMA_NAME
 
 
+def _review_mode(ctx: Ctx) -> str:
+    """The job's own review mode, else the host's."""
+    return effective_review_mode(ctx.job, ctx.config)
+
+
 def _command(ctx: Ctx, review_root: Path | None = None) -> tuple[str, ...]:
     """The review step may use its own command. {guidelines} names the review folder of the job's
     document copy, {review} the review profile, {schema} the verdict schema file, {output} the
-    file of the last message (print mode)."""
+    file of the last message (print mode). A print job never falls back to `omp_command`."""
     config = ctx.config
-    if ctx.stage != "review" or config.review_command is None:
+    if ctx.stage != "review":
+        return config.omp_command
+    mode = _review_mode(ctx)
+    command = review_command(config, mode)
+    if command is None:
+        if mode == "print":
+            raise StepError(
+                "review_mode print needs a print review command; the job never falls back to rpc"
+            )
         return config.omp_command
     fields = {
         "{guidelines}": str(review_docs.guide_dir(ctx.folder / "review-docs")),
@@ -1167,7 +1182,28 @@ def _command(ctx: Ctx, review_root: Path | None = None) -> tuple[str, ...]:
     }
     if review_root is not None:
         fields["{output}"] = str(review_root / "reply.txt")
-    return tuple(fields.get(part, part) for part in config.review_command)
+    return tuple(fields.get(part, part) for part in command)
+
+
+def _record_review_launch(ctx: Ctx, review_root: Path) -> None:
+    """Record the effective mode and argv of this review before it starts."""
+    mode = _review_mode(ctx)
+    argv = _command(ctx, review_root)
+    if mode == "rpc":
+        argv = (*argv, "--mode", "rpc", "--no-ui")
+    _apply(
+        ctx,
+        lambda j: {
+            "events": _event(
+                j,
+                type="review_launch",
+                attempt=j.attempt,
+                round=len(j.reviews) + 1,
+                mode=mode,
+                argv=list(argv),
+            )
+        },
+    )
 
 
 def _write_schema(ctx: Ctx) -> dict:
@@ -1950,9 +1986,10 @@ def _review_step(ctx: Ctx) -> int:
     name = f"review-{len(job.reviews)}-{len(job.checks)}"
     review_root = ctx.folder / "reviews" / name
     review_root.mkdir(parents=True, exist_ok=True)
+    _record_review_launch(ctx, review_root)
     snapshot = _snapshot(ctx, review_root)
     dispositions = job_findings.bot_dispositions(job, ctx.folder)
-    if ctx.config.review_mode == "print":
+    if _review_mode(ctx) == "print":
         message = _review_message(ctx, guidelines, False, review_root, scope, dispositions)
         text, reply_problem = _print_reply(ctx, message, review_root)
     else:
@@ -2124,7 +2161,7 @@ def _judge(
         "base": base,
         "body": body,
         "session_path": (
-            "" if ctx.config.review_mode == "print" else ctx.jobs.load()[job.id].session_path
+            "" if _review_mode(ctx) == "print" else ctx.jobs.load()[job.id].session_path
         ),
         "problems": [],
         "findings": [],
