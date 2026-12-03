@@ -22,6 +22,10 @@ from .rate_limit import RateLimit, prompt_rate_limit, scrub
 DEFAULT_FRAME_BYTES = 1 << 20
 DEFAULT_REASSEMBLED_BYTES = 64 << 20
 STARTUP_STDERR_BYTES = 16384
+# Frames that show the session is working: each one moves the idle deadline of a prompt.
+PROGRESS_FRAMES = frozenset({"message_end", "tool_execution_end", "turn_end", "subagent_progress"})
+# No prompt outlives this, however many progress frames it sends.
+PROMPT_CAP_SECONDS = 24 * 3600
 OPEN_SESSION_NEEDS = (
     "the omp command must support the public open_session provider and modelId "
     'override (docs/configuration.md, "Model selection")'
@@ -165,6 +169,7 @@ class RpcClient:
         self._exit: int | None = None
         self._last_stop: object = None
         self._yield_stop: object = None
+        self._activity = time.monotonic()
 
     def __enter__(self) -> "RpcClient":
         return self
@@ -263,6 +268,8 @@ class RpcClient:
                 self._note_agent_end(frame)
             elif kind == "session_settled":
                 self._settled += 1
+            if kind in PROGRESS_FRAMES:
+                self._activity = time.monotonic()
             elif _is_failure_frame(frame):
                 text = json.dumps(frame)[:500]
                 self._failure = self._failure or RpcError(f"omp reported: {text}")
@@ -287,8 +294,16 @@ class RpcClient:
         if frame.get("yielded", frame.get("isTerminal") is not False):
             self._yield_stop = self._last_stop
 
-    def _wait(self, predicate: Callable[[], object], timeout: float, what: str):
-        deadline = time.monotonic() + timeout
+    def _wait(
+        self,
+        predicate: Callable[[], object],
+        timeout: float,
+        what: str,
+        limit: Callable[[], float] | None = None,
+    ):
+        """Wait for `predicate`. `limit`, when given, returns the current deadline and is read
+        again on every wake, so progress frames can move it; `timeout` is then unused."""
+        fixed = time.monotonic() + timeout
         with self._cv:
             while True:
                 if self.abort.is_set():
@@ -301,7 +316,7 @@ class RpcClient:
                 if self._closed:
                     code = self._proc.poll() if self._proc else None
                     raise RpcError(f"omp exited (code {code}) while waiting for {what}")
-                remaining = deadline - time.monotonic()
+                remaining = (limit() if limit is not None else fixed) - time.monotonic()
                 if remaining <= 0:
                     raise RpcTimeout(f"timed out waiting for {what}")
                 self._cv.wait(min(remaining, 0.2))
@@ -363,12 +378,23 @@ class RpcClient:
             )
         return data
 
-    def prompt_and_wait(self, message: str, timeout: float) -> dict:
-        """Send one prompt; return prompt_result once started, completed and settled."""
-        deadline = time.monotonic() + timeout
+    def prompt_and_wait(
+        self, message: str, timeout: float, cap: float = PROMPT_CAP_SECONDS
+    ) -> dict:
+        """Send one prompt; return prompt_result once started, completed and settled.
+
+        `timeout` is an idle limit: every progress frame moves the deadline to now plus
+        `timeout`. `cap` bounds the whole prompt. The ack keeps its own limit."""
+        start = time.monotonic()
+        hard = start + cap
+
+        def limit() -> float:
+            return min(self._activity + timeout, hard)
+
         with self._cv:
             starts, settled = self._agent_starts, self._settled
             self._yield_stop = None
+            self._activity = start
         ident = self._next_id()
         self._send({"id": ident, "type": "prompt", "message": message})
         try:
@@ -380,12 +406,12 @@ class RpcClient:
             data = ack.get("data")
             if isinstance(data, dict) and data.get("agentInvoked") is False:
                 raise RpcError("the prompt finished without an agent turn")
-            result = self._wait(lambda: self._results.pop(ident, None), _left(deadline), "result")
+            result = self._wait(lambda: self._results.pop(ident, None), 0, "result", limit)
             _accept_result(result)
             with self._cv:
                 if self._agent_starts <= starts:
                     raise RpcError("no agent_start was seen for the prompt")
-            self._wait_settled(deadline, settled)
+            self._wait_settled(limit, settled)
             with self._cv:
                 stop = self._yield_stop
             if stop in {"error", "aborted"}:
@@ -395,19 +421,19 @@ class RpcClient:
             raise
         return result
 
-    def _wait_settled(self, deadline: float, seen: int) -> None:
+    def _wait_settled(self, limit: Callable[[], float], seen: int) -> None:
         while True:
-            left = _left(deadline)
-            state = self.request("get_state", left)
+            state = self.request("get_state", _left(limit()))
             if state.get("isSettled") is True and not state.get("hasPendingAsyncWork"):
                 return
             with self._cv:
                 if self._settled > seen and state.get("isSettled") is not False:
                     return
+            poll = time.monotonic() + self.poll
             try:
-                self._wait(lambda: self._settled > seen, min(self.poll, _left(deadline)), "settle")
+                self._wait(lambda: self._settled > seen, 0, "settle", lambda: min(poll, limit()))
             except RpcTimeout:
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= limit():
                     raise
 
     def _abort_quietly(self) -> None:
