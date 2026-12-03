@@ -1418,6 +1418,21 @@ def test_landing_serializes_common_repository_but_not_independent_work(
     assert board.get(first).unit == ""
 
 
+def test_a_draft_ci_wait_does_not_reserve_the_repository(tmp_path: Path) -> None:
+    board = Board(tmp_path, slots=3)
+    repo = make_repo(tmp_path)
+    first = board.add(target=str(repo))
+    second = board.add(target=str(repo))
+    for identifier in (first, second):
+        board.set(identifier, stage="land")
+    assert board.scan() == [first]
+    assert board.get(second).wait_reason == "repository"
+
+    landing = board.get(first)
+    board.set(first, land_state={**landing.land_state, "draft_unlocked": landing.attempt})
+    assert board.scan() == [second]
+
+
 def test_ci_fix_releases_land_only_after_the_old_service_exits(tmp_path: Path) -> None:
     board = Board(tmp_path)
     repo = make_repo(tmp_path)

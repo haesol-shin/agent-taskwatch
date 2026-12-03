@@ -496,18 +496,30 @@ class Transaction:
         self.save(republish={"from": head})
         self.prepare_republish()
 
+    def release_for_draft_ci(self):
+        """Drop the repository lock for the draft CI observation.
+
+        The wait neither pushes nor merges, so it needs no exclusion. While it runs another
+        landing may move main; this job notices at its reviewed landing, whose base guard,
+        base update, push and CI run under the lock again. The marker names this attempt, so a
+        restarted unit, which takes the lock first, is never mistaken for an unlocked one.
+        """
+        fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+        self.save(draft_unlocked=self.ctx.job.attempt)
+
     def draft(self):
         """Push the branch, open a draft PR, wait for its CI, then hand it to the review.
 
         The flow order is machine checks, CI, then the independent review, as GitHub's own
         workflow does. A failed CI conclusion returns to fix on this branch and pull request
-        while the CI fix budget holds.
+        while the CI fix budget holds. Only the CI wait runs without the repository lock.
         """
         self.initialize_draft()
         self.base_guard()
         self.head()
         self.observe_base_update()
         self.draft_pull_request()
+        self.release_for_draft_ci()
         try:
             self.ci(bots=False, cycle=self.state.get("identity", ""))
         except LandStop as exc:
