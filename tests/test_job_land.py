@@ -166,6 +166,8 @@ def listing_of_runs(sha):
     state["ci_index"] = min(calls, len(state["ci"]) - 1)
     state["ci_calls"] = calls + 1
     save()
+    if take("kill_on_ci"):
+        kill_caller()
     if take("advance_main_on_ci"):
         external_commit()
     if state.get("advance_main_always"):
@@ -3655,6 +3657,47 @@ def test_ci_before_review_fixes_the_draft_and_merges_the_same_pr(make):
     assert len(done.reviews) == 1 and done.reviews_used == 1
     assert lab.writes() == ["pr create", "run rerun", "pr edit", "pr ready", "pr merge"]
     assert git(lab.bare, "log", "-1", "--format=%s", state["S"]) == "feat(x): add (#17)"
+
+
+def test_the_draft_ci_wait_holds_no_repository_lock(make):
+    lab = make()
+    lab.accept()
+    lock = lab.repo / ".git" / "HEAD"
+    with lock.open() as held, lock.open() as other:
+        job = lab.put("land")
+        ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+        tx = job_land.Transaction(ctx, held.fileno())
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name in (
+            "initialize_draft",
+            "base_guard",
+            "head",
+            "observe_base_update",
+            "draft_pull_request",
+            "to_review",
+        ):
+            setattr(tx, name, lambda *args, **kwargs: None)
+        seen = {}
+
+        def ci(**kwargs):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen["marker"] = tx.state.get("draft_unlocked")
+
+        tx.ci = ci
+        tx.draft()
+    assert seen["marker"] == job.attempt
+
+
+def test_a_crash_during_the_unlocked_draft_ci_wait_reuses_the_push_and_pr(make):
+    lab = make(window=90, host=FLOW_HOST)
+    lab.prepare()
+    lab.edit(kill_on_ci=1)
+    lab.scenario([{"reply": f"{CODE_PASS}\nNo findings."}])
+    lab.finish()
+    forge = lab.forge()
+    assert len(forge["created"]) == 1 and list(forge["pulls"]) == ["17"]
+    assert lab.writes() == ["pr create", "pr edit", "pr ready", "pr merge"]
+    assert lab.remote_land_branch() == lab.land()["H"]
 
 
 @pytest.mark.parametrize(("draft", "main_moved"), [(True, False), (True, True), (False, True)])

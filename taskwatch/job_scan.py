@@ -606,6 +606,9 @@ def _holds(job: JobState) -> bool:
 
 
 def _land_unit(job: JobState) -> bool:
+    if job.land_state.get("draft_unlocked") == job.attempt:
+        # The draft CI wait holds no repository lock, so it must not hold the reservation.
+        return False
     # A runner can set its next stage before its current unit drops the repository lock.
     for event in reversed(job.events):
         if event.get("source") == "scan" and event.get("kind") == "launched":
