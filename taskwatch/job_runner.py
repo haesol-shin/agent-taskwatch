@@ -209,7 +209,8 @@ def _rate_limited(jobs: Jobs, job: JobState, message: str, limit: RateLimit) -> 
 
     The review this attempt reserved and never completed is refunded, nobody else's. A known
     deadline keeps the saved stage for the scanner to retry once it has passed; none stops for
-    the owner. The process ends here; nothing sleeps until the deadline."""
+    the owner. A retry that hits 429 again takes this same path: one more event, still no
+    recovery or review spent. The process ends here; nothing sleeps until the deadline."""
 
     def build(current: JobState) -> dict:
         now = _now()

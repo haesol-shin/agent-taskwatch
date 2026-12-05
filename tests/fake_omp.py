@@ -18,6 +18,7 @@ A turn runs when a prompt arrives (the Nth prompt over all processes takes turn 
   pulse: {count, every}: after the sleep, a progress frame every `every` seconds, `count` times
   notice: emit a session-persistence error notice; oversize: emit a frame over the limit
   error: prompt_result error object, for example a quota failure with status "failed"
+  messages: [message, ...]  public message_end frames before the result
   (scenario) exit_code: exit code after stdin closes
 
 Models. Each process launches on one model: `--model provider/id` on its command line, or
@@ -225,6 +226,8 @@ def prompt(cmd: dict) -> None:
             sys.stdout.write(json.dumps(big) + "\n")
             sys.stdout.flush()
     record_prompt(cmd["message"])
+    for message in turn.get("messages", []):
+        emit({"type": "message_end", "message": message})
     emit({"type": "agent_end", "messages": [], "isTerminal": True, "yielded": True})
     followup = turn.get("followup_error")
     emit(

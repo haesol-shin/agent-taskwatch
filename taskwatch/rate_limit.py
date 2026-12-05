@@ -1,10 +1,10 @@
 """Terminal HTTP 429 failures and the retry deadline they evidence.
 
-Only a terminal diagnostic counts: the error of a finished prompt, or the stderr of a review
-command that exited with a failure. Conversation text and tool output are never scanned. A
-hint is an RFC 9110 `Retry-After` (integer seconds or an HTTP date) or the provider's integer
-`retry-after-ms`; the millisecond form is not an RFC fractional second. Nothing here sleeps or
-invents a delay.
+Only a terminal diagnostic establishes a rate-limited step. An RPC prompt that ends in 429
+can also use earlier model error diagnostics from that prompt. Conversation text and tool
+output are never scanned. A hint is an RFC 9110 `Retry-After` (integer seconds or an HTTP date)
+or the provider's integer `retry-after-ms`; the millisecond form is not an RFC fractional
+second. Nothing here sleeps or invents a delay.
 """
 
 import json
@@ -47,8 +47,7 @@ _SECRET = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class RateLimit:
-    """A terminal 429. `retry_at` is the latest valid deadline (epoch seconds); None when the
-    diagnostic gave no usable hint."""
+    """A terminal 429 with its earliest valid deadline (epoch seconds), if known."""
 
     retry_at: float | None
 
@@ -77,12 +76,19 @@ def _deadlines(text: str, now: float) -> list[float]:
 
 def _limit(text: str, now: float | None) -> RateLimit:
     deadlines = _deadlines(text, time.time() if now is None else now)
-    return RateLimit(max(deadlines) if deadlines else None)
+    return RateLimit(min(deadlines, default=None))
 
 
-def prompt_rate_limit(message: str, now: float | None = None) -> RateLimit | None:
-    """`message` is the error of a finished prompt, with or without its `prompt ended` prefix."""
-    return _limit(message, now) if _PROMPT_429.match(message) else None
+def prompt_rate_limit(
+    message: str, now: float | None = None, *, error_status: object = None
+) -> RateLimit | None:
+    """Read an RPC model error with a numeric 429 status or a leading 429."""
+    if error_status is None:
+        if not _PROMPT_429.match(message):
+            return None
+    elif error_status != 429:
+        return None
+    return _limit(message, now)
 
 
 def print_rate_limit(stderr: str, now: float | None = None) -> RateLimit | None:
