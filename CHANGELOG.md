@@ -36,6 +36,7 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 - A code review judges the design first, with named dimensions for complexity, data lifetime, failure modes, performance, test validity and extensibility, reads every implementation of a changed port, treats a data lifetime, persistence or concurrency violation on a realistic path as P1, and runs or reproduces the restart, cancel and streaming paths the change adds ([review](docs/review/code.md), [severity](docs/review/common.md)).
 
 ### Fixed
+- Resuming a squash landing stopped by a moved base before publication sends it back to fix with any conflict paths, then starts a new landing with the repaired merge base and a fresh update budget ([base update](docs/configuration.md#base-update)).
 - A fix message includes every pending review, check and CI failure, even when the approved plan was amended or a newer failure was recorded.
 - Ignored files no longer keep a finished job's worktree once its declared outputs are safe ([cleanup](docs/configuration.md#code-job-work-folders)).
 - After a land unit exits, CI fixes no longer hold up other jobs landing in the same repository; the fixed job queues again and keeps its branch and pull request ([landing](docs/configuration.md#automatic-landing)).
