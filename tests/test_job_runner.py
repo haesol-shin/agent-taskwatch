@@ -1599,6 +1599,45 @@ def test_a_429_with_a_deadline_keeps_the_saved_stage_and_spends_nothing(env):
     assert (event["stage"], event["retry_not_before"]) == ("work", job.retry_not_before)
 
 
+def test_fallback_429s_retry_at_the_earliest_deadline_without_spending_budget(env):
+    detail = "429 Retry-After: 1209600"
+    first = limited(detail)
+    first["messages"] = [
+        {
+            "role": "assistant",
+            "stopReason": "error",
+            "provider": "synthetic",
+            "model": "first",
+            "errorStatus": 429,
+            "errorMessage": "Quota exceeded; retry-after-ms=1020000",
+        },
+        {
+            "role": "assistant",
+            "stopReason": "error",
+            "provider": "synthetic",
+            "model": "last",
+            "errorStatus": 429,
+            "errorMessage": detail,
+        },
+    ]
+    env.scenario([first, limited("429 Retry-After: 120")])
+    env.to_review()
+    for delay in (1020, 120):
+        before = time.time()
+        assert env.run("review", reviews_used=2, recoveries=2) == 1
+        job = env.get()
+        assert before + delay <= job.retry_not_before <= time.time() + delay
+        assert (job.stage, job.reviews_used, job.review_inflight, job.recoveries) == (
+            "review",
+            1,
+            0,
+            2,
+        )
+    events = [e for e in job.events if e["type"] == "rate_limited"]
+    assert [e["stage"] for e in events] == ["review", "review"]
+    assert events[1]["retry_not_before"] == job.retry_not_before
+
+
 @pytest.mark.parametrize("stage", ["work", "review"])
 def test_a_pre_epoch_retry_date_is_saved_and_retried_once_by_the_scanner(env, stage):
     from taskwatch.job_scan import scan_jobs

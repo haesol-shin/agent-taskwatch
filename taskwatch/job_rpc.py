@@ -169,6 +169,8 @@ class RpcClient:
         self._exit: int | None = None
         self._last_stop: object = None
         self._yield_stop: object = None
+        self._prompt_id: str | None = None
+        self._retry_at: float | None = None
         self._activity = time.monotonic()
 
     def __enter__(self) -> "RpcClient":
@@ -260,10 +262,14 @@ class RpcClient:
                 self._responses[frame["id"]] = frame
             elif kind == "prompt_result" and isinstance(frame.get("id"), str):
                 self._results[frame["id"]] = frame
+                if frame["id"] == self._prompt_id:
+                    self._prompt_id = None
             elif kind == "agent_start":
                 self._agent_starts += 1
             elif kind == "message_end":
-                self._note_message(frame.get("message"))
+                message = frame.get("message")
+                self._note_message(message)
+                self._note_retry_hint(message)
             elif kind == "agent_end":
                 self._note_agent_end(frame)
             elif kind == "session_settled":
@@ -285,6 +291,22 @@ class RpcClient:
     def _note_message(self, message: object) -> None:
         if isinstance(message, dict) and message.get("role") == "assistant":
             self._last_stop = message.get("stopReason")
+
+    def _note_retry_hint(self, message: object) -> None:
+        if (
+            self._prompt_id is None
+            or not isinstance(message, dict)
+            or message.get("role") != "assistant"
+        ):
+            return
+        detail = message.get("errorMessage")
+        if not isinstance(detail, str):
+            return
+        limit = prompt_rate_limit(detail, error_status=message.get("errorStatus"))
+        if limit is None or (retry_at := limit.retry_at) is None:
+            return
+        if self._retry_at is None or retry_at < self._retry_at:
+            self._retry_at = retry_at
 
     def _note_agent_end(self, frame: dict) -> None:
         for message in frame.get("messages") or ():
@@ -391,13 +413,15 @@ class RpcClient:
         def limit() -> float:
             return min(self._activity + timeout, hard)
 
+        ident = self._next_id()
         with self._cv:
             starts, settled = self._agent_starts, self._settled
             self._yield_stop = None
             self._activity = start
-        ident = self._next_id()
-        self._send({"id": ident, "type": "prompt", "message": message})
+            self._prompt_id = ident
+            self._retry_at = None
         try:
+            self._send({"id": ident, "type": "prompt", "message": message})
             ack = self._wait(
                 lambda: self._responses.pop(ident, None), min(timeout, 120), "prompt ack"
             )
@@ -407,7 +431,8 @@ class RpcClient:
             if isinstance(data, dict) and data.get("agentInvoked") is False:
                 raise RpcError("the prompt finished without an agent turn")
             result = self._wait(lambda: self._results.pop(ident, None), 0, "result", limit)
-            _accept_result(result)
+            # Dispatch has closed the hint window at the matching result frame.
+            _accept_result(result, self._retry_at)
             with self._cv:
                 if self._agent_starts <= starts:
                     raise RpcError("no agent_start was seen for the prompt")
@@ -419,6 +444,9 @@ class RpcClient:
         except RpcTimeout:
             self._abort_quietly()
             raise
+        finally:
+            with self._cv:
+                self._prompt_id = None
         return result
 
     def _wait_settled(self, limit: Callable[[], float], seen: int) -> None:
@@ -519,17 +547,21 @@ def _left(deadline: float) -> float:
     return left
 
 
-def _accept_result(result: dict) -> None:
+def _accept_result(result: dict, fallback_retry_at: float | None = None) -> None:
     if result.get("agentInvoked") is not True:
         raise RpcError("prompt_result says no agent ran")
     status = result.get("status")
     if status != "completed":
         error = result.get("error")
         detail = error.get("message") if isinstance(error, dict) else ""
-        # Only the terminal error of this prompt is read, never conversation or tool text.
+        # Earlier hints can shorten the wait but cannot make the result a 429.
         limit = None
         if status in {"error", "failed"} and isinstance(detail, str):
             limit = prompt_rate_limit(detail)
         if limit is not None:
+            if fallback_retry_at is not None and (
+                limit.retry_at is None or fallback_retry_at < limit.retry_at
+            ):
+                limit = RateLimit(fallback_retry_at)
             raise RpcError(scrub(f"prompt ended {status}: {detail}"), limit)
         raise RpcError(f"prompt ended {status}: {detail}")

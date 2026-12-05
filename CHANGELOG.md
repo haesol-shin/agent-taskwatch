@@ -37,6 +37,7 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 
 ### Fixed
 - Resuming a squash landing stopped by a moved base before publication sends it back to fix with any conflict paths, then starts a new landing with the repaired merge base and a fresh update budget ([base update](docs/configuration.md#base-update)).
+- When a prompt ends in HTTP 429 after model fallbacks, the job retries at the earliest recovery time reported by a model it tried. The earliest hint also wins when one diagnostic contains several ([rate limits](docs/configuration.md#rate-limits)).
 - A fix message includes every pending review, check and CI failure, even when the approved plan was amended or a newer failure was recorded.
 - Ignored files no longer keep a finished job's worktree once its declared outputs are safe ([cleanup](docs/configuration.md#code-job-work-folders)).
 - After a land unit exits, CI fixes no longer hold up other jobs landing in the same repository; the fixed job queues again and keeps its branch and pull request ([landing](docs/configuration.md#automatic-landing)).

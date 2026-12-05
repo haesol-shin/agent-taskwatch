@@ -93,9 +93,8 @@ def limit_of(message: str, status: str = "error"):
         ("429 slow down retry-after-ms=0", 0.0),
         ("429 too many requests, Retry-After: 120", 120.0),
         ("429 retry-after=0", 0.0),
-        # several authoritative hints: the latest deadline wins
-        ("429 retry-after-ms=5000 Retry-After: 90 retry-after-ms=1000", 90.0),
-        ("429 Retry-After: 2678400 retry-after-ms=1000", 2678400.0),
+        ("429 retry-after-ms=5000 Retry-After: 90 retry-after-ms=1000", 1.0),
+        ("429 Retry-After: 2678400 retry-after-ms=1000", 1.0),
         (f"429 retry-after-ms={10**15 - 1}", (10**15 - 1) / 1000),
         ("429 Retry-After: 99999999999", 99999999999.0),
     ],
@@ -179,18 +178,56 @@ def test_a_rate_limit_diagnostic_hides_credentials():
     assert "abcdef0123456789" not in str(error) and "retry-after-ms=1000" in str(error)
 
 
-def _fake_client(tmp_path, monkeypatch, turn):
+def _fake_client(tmp_path, monkeypatch, *turns):
     import json
     from pathlib import Path
 
     scenario = tmp_path / "scenario.json"
-    scenario.write_text(json.dumps({"turns": [turn]}), encoding="utf-8")
+    scenario.write_text(json.dumps({"turns": turns}), encoding="utf-8")
     monkeypatch.setenv("FAKE_OMP_SCENARIO", str(scenario))
     monkeypatch.setenv("FAKE_OMP_STATE", str(tmp_path / "state"))
     fake = Path(__file__).with_name("fake_omp.py")
     client = RpcClient([sys.executable, str(fake)], tmp_path)
     client.start(10)
     return client
+
+
+def test_tool_output_does_not_supply_a_terminal_429_deadline(tmp_path, monkeypatch):
+    turn = {
+        "messages": [
+            {
+                "role": "toolResult",
+                "content": [{"type": "text", "text": "429 Retry-After: 1"}],
+                "errorStatus": 429,
+                "errorMessage": "429 Retry-After: 1",
+            }
+        ],
+        "status": "error",
+        "error": {"message": "429 Retry-After: 120"},
+    }
+    with _fake_client(tmp_path, monkeypatch, turn) as rpc:
+        before = time.time()
+        with pytest.raises(RpcError) as info:
+            rpc.prompt_and_wait("go", 10)
+    assert before + 120 <= info.value.rate_limit.retry_at <= time.time() + 120
+
+
+@pytest.mark.parametrize("detail", ["429 no hint", "500 final failure"])
+def test_hints_only_apply_to_a_terminal_429_of_the_same_prompt(tmp_path, monkeypatch, detail):
+    hint = {"role": "assistant", "stopReason": "error", "errorMessage": "429 Retry-After: 1"}
+    prior = {"messages": [hint, {"role": "assistant", "stopReason": "stop"}]}
+    final = {"status": "error", "error": {"message": detail}}
+    if detail.startswith("500"):
+        final["messages"] = [hint]
+    with _fake_client(tmp_path, monkeypatch, prior, final) as rpc:
+        rpc.prompt_and_wait("first", 10)
+        with pytest.raises(RpcError) as info:
+            rpc.prompt_and_wait("second", 10)
+    limit = info.value.rate_limit
+    if detail.startswith("429"):
+        assert limit is not None and limit.retry_at is None
+    else:
+        assert limit is None
 
 
 def test_progress_frames_keep_a_session_past_the_idle_limit(tmp_path, monkeypatch):
