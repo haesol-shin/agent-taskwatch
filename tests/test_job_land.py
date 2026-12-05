@@ -1191,8 +1191,8 @@ def test_base_update_stops_before_publishing_a_link_to_changed_snapshot_bytes(ma
     cleaned_forge(lab)
 
 
-def test_moved_default_branch_with_an_overlapping_conflict_parks(make):
-    lab = make()
+def test_resume_fixes_a_moved_base_conflict_before_publication(make):
+    lab = make(window=30)
     path = "config~deadbee"
     lab.accept({path: "result\n"})
     main = lab.advance_remote_file(path, "main\n")
@@ -1201,6 +1201,53 @@ def test_moved_default_branch_with_an_overlapping_conflict_parks(make):
     assert "base_updates" not in job.land_state and "H" not in job.land_state
     assert git(lab.bare, "rev-parse", "refs/heads/main") == main
     cleaned_forge(lab)
+    assert job.resume_stage == "fix"
+
+    lab.resume()
+    assert lab.get().resume_stage == "fix"
+    lab.scenario(
+        [
+            {
+                "run": [["git", "rebase", "-X", "theirs", "origin/main"]],
+                "reply": "Rebased and resolved the conflict.",
+            },
+            {"reply": f"{CODE_PASS}\nNo findings."},
+        ]
+    )
+    lab.drive(lambda j: j.stage == "check")
+    prompt = next(p for p in lab.prompts() if "This is a fix round." in p)
+    assert f"automatic base update conflicts: {path}" in prompt
+    assert "Rebase onto or merge the current main" in prompt
+    latest_main = lab.advance_remote_file("later.txt")
+    done = lab.finish()
+    state = lab.land()
+    assert done.base == done.texts["pr"]["base"] == state["B"] == main
+    assert done.reviews[-1]["texts"]["pr"]["base"] == main
+    assert state["M"] == latest_main
+    assert git(lab.bare, "show", f"{state['S']}:{path}") == "result"
+    assert git(lab.bare, "show", f"{state['S']}:later.txt") == "external"
+
+
+def test_resume_of_prepublication_base_move_gets_a_fresh_update_budget(make):
+    lab = make(window=30)
+    lab.accept()
+    job = lab.get()
+    updates = [{"M": lab.advance_remote()} for _ in range(job_land.MAX_BASE_UPDATES)]
+    lab.jobs.save(
+        replace(job, land_state={"base_updates": updates, "M": updates[-1]["M"]}), time.time()
+    )
+    main = lab.advance_remote_file("later.txt")
+    stopped = lab.park("land_base_moved")
+    assert "moved more than" in stopped.error
+    cleaned_forge(lab)
+
+    lab.resume()
+    lab.scenario([fix_turn(), {"reply": f"{CODE_PASS}\nNo findings."}])
+    lab.finish()
+    state = lab.land()
+    assert state["B"] == job.base and state["M"] == main
+    assert [update["M"] for update in state["base_updates"]] == [main]
+    assert git(lab.bare, "show", f"{state['S']}:fixed.txt") == "fixed"
 
 
 def test_rename_conflict_reports_the_original_name_even_with_a_hash_suffix(make):
@@ -1352,6 +1399,7 @@ def test_base_update_can_be_turned_off(make):
     lab.advance_remote_file("external.txt")
     job = lab.park("land_base_moved")
     assert job.error == "fresh default branch differs from accepted base"
+    assert job.resume_stage == "fix"
     cleaned_forge(lab)
 
 
@@ -1365,6 +1413,7 @@ def test_an_old_parked_base_move_applies_the_update_on_resume(make):
     lab.jobs.save(
         replace(
             job,
+            resume_stage="land",
             land_state={
                 key: value for key, value in job.land_state.items() if key != "base_update_enabled"
             },
@@ -1426,6 +1475,8 @@ def test_repeated_main_movement_is_bounded(make):
     assert "more than 3" in job.error
     assert len(job.land_state["base_updates"]) == 3
     assert lab.writes() == ["pr create"] and lab.hook_calls() == []
+    lab.resume()
+    assert lab.get().resume_stage == "land"
 
 
 def test_foreign_remote_head_is_never_overwritten(make):
@@ -4130,13 +4181,22 @@ def test_a_merge_repository_republishes_a_same_tree_commit(make):
     assert len(lab.forge()["created"]) == 1
 
 
-def test_a_merge_method_repository_parks_a_moved_base(make):
+@pytest.mark.parametrize("published", [False, True])
+def test_a_merge_method_repository_parks_a_moved_base(make, published):
     lab = make(merge_method="merge", window=30)
     lab.accept()
-    lab.edit(advance_main_on_ci=1)
+    if published:
+        lab.edit(advance_main_on_ci=1)
+    else:
+        lab.advance_remote_file("later.txt")
     job = lab.park("land_base_moved")
-    assert job.land_state["H"] == job.reviews[-1]["fingerprint"]
+    if published:
+        assert job.land_state["H"] == job.reviews[-1]["fingerprint"]
+    else:
+        cleaned_forge(lab)
     assert not lab.forge().get("merge_calls")
+    lab.resume()
+    assert lab.get().resume_stage == "land"
 
 
 def test_a_second_text_edit_on_the_same_head_is_not_an_unknown_ack(make):

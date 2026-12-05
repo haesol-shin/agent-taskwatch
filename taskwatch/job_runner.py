@@ -829,13 +829,21 @@ def _fix_reason(job: JobState) -> str:
         problems = "\n".join(f"- {p}" for p in check["problems"])
         parts.append(f"The deterministic check failed.\n{problems}\nFull output: {check['log']}")
 
-    failure = job.land_state.get("base_update_failure")
+    land = job.land_state
+    failure = land.get("base_update_failure")
     if failure and failure.get("at", 0) > fixed_at:
         parts.append(
             "The check failed on the accepted result merged onto a moved default branch.\n"
             f"New main: {failure.get('M', '(not recorded)')}\n"
             f"Exit code: {failure.get('exit_code', '(not recorded)')}\n"
             f"Full output: {failure.get('log', '(not recorded)')}"
+        )
+    if land.get("restart_after_fix") and land["last_error"] == "land_base_moved":
+        branch = land["repo"]["default_branch"]
+        parts.append(
+            f"The default branch ({branch}) moved before publication.\n"
+            f"Landing stopped: {land['error']}\n"
+            f"Rebase onto or merge the current {branch} and resolve any conflicts."
         )
 
     if ci is not None:
@@ -1750,6 +1758,28 @@ def _shape(ctx: Ctx, problems: list[str]) -> tuple[str, str, dict]:
     return fingerprint, basis, texts
 
 
+def _restart_landing(ctx: Ctx) -> dict:
+    """Use the repaired result's range for check and review, before landing initializes B."""
+    if not ctx.job.land_state.get("restart_after_fix"):
+        return {}
+    branch = ctx.job.land_state["repo"]["default_branch"]
+    ref = f"refs/remotes/origin/{branch}"
+    env = ctx.env
+    fetched = job_workspace._git(
+        ctx.workspace,
+        env,
+        "fetch",
+        "--no-tags",
+        "origin",
+        f"+refs/heads/{branch}:{ref}",
+        timeout=ctx.config.land_command_timeout,
+    )
+    if fetched.returncode:
+        raise StepError(f"cannot fetch {branch} after landing fix: {fetched.stderr}")
+    base = _git_ok(ctx.workspace, ["merge-base", "HEAD", ref], env=env).decode().strip()
+    return {"base": base, "base_note": "", "land_state": {}}
+
+
 def shape_problems(
     jobs: Jobs, config: JobConfig, job: JobState, run_command: bool = False
 ) -> list[str]:
@@ -1761,6 +1791,11 @@ def shape_problems(
     if not job.workspace or not Path(job.workspace).is_dir():
         raise ValueError("the job has no workspace yet")
     ctx = Ctx(jobs, config, job, jobs.folder(job), Path(job.workspace))
+    try:
+        if changes := _restart_landing(ctx):
+            ctx = replace(ctx, job=replace(job, **changes))
+    except (OSError, ValueError, StepError, subprocess.SubprocessError) as exc:
+        return [str(exc)]
     problems: list[str] = []
     if run_command:
         problems += _precheck(ctx)
@@ -1865,6 +1900,9 @@ def _command_run(ctx: Ctx, seq: int) -> tuple[dict, list[str]]:
 
 
 def _check_step(ctx: Ctx) -> int:
+    if changes := _restart_landing(ctx):
+        _apply(ctx, lambda j: changes)
+        ctx = replace(ctx, job=replace(ctx.job, **changes))
     job = ctx.job
     seq = len(job.checks) + len(job.reviews) + 1
     run, problems = _command_run(ctx, seq)

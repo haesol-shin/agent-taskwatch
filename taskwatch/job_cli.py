@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .activity import activity
 from .job_findings import stop_problems
+from .job_land import restartable_base_stop
 from .jobs import JobConfig, Jobs, JobState, load_job_config, supersede_problem
 from .state import RecordError, _create_new, _make_dirs
 
@@ -308,6 +309,18 @@ def _cancel_link(job: JobState, records: dict[str, JobState], args: argparse.Nam
     return {"superseded_by": args.superseded_by}
 
 
+def _resume_base_fix(job: JobState) -> dict:
+    if not restartable_base_stop(job, job.wait_reason):
+        return {}
+    if job.resume_stage != "fix" and not job.land_state.get("base_update_enabled"):
+        # Older records without an active base update still retry the saved land stage.
+        return {}
+    return {
+        "resume_stage": "fix",
+        "land_state": {**job.land_state, "restart_after_fix": True},
+    }
+
+
 def _action(jobs: Jobs, root: Path, args: argparse.Namespace) -> dict:
     now = time.time()
     landed = _landed_link(jobs, root, args) if getattr(args, "landed_as", None) else {}
@@ -339,9 +352,10 @@ def _action(jobs: Jobs, root: Path, args: argparse.Namespace) -> dict:
             if job.stage != "user_wait":
                 raise ValueError("job needs user judgment")
             _check_root_cause(jobs, job)
+            base_fix = _resume_base_fix(job)
             # A resume opens a new review cycle at the saved stage and keeps every record. It
             # never skips a rate-limit deadline: the scanner still waits for `retry_not_before`.
-            landing = job.resume_stage == "land"
+            landing = job.resume_stage == "land" and not base_fix
             job = replace(
                 job,
                 stage="deliver_pending" if job.resume_stage == "deliver_pending" else "queued",
@@ -354,6 +368,7 @@ def _action(jobs: Jobs, root: Path, args: argparse.Namespace) -> dict:
                 review_inflight=job.review_inflight if landing else 0,
                 # A new cycle opens a new check budget too; landing keeps the one it has.
                 check_cycle_start=job.check_cycle_start if landing else len(job.checks),
+                **base_fix,
             )
         entry = sum(e.get("type") in {"resume", "approve"} for e in job.events) + 1
         event = {"type": command, "at": now, "reason": args.reason, **link}

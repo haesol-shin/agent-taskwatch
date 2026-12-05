@@ -66,6 +66,19 @@ def resume_entry(job):
     return sum(e.get("type") in {"resume", "approve"} for e in job.events)
 
 
+def restartable_base_stop(job, reason):
+    """A base fix can start a new transaction only before any publication write."""
+    state = job.land_state
+    return (
+        job.merge_method == "squash"
+        and reason in {"land_base_moved", "land_base_update_failed"}
+        and not any(
+            state.get(key)
+            for key in ("push_intent", "pushed", "create_intent", "pr", "S", "merge_intent")
+        )
+    )
+
+
 def is_published(state):
     return any(state.get(key) for key in PUBLICATION)
 
@@ -2307,9 +2320,10 @@ def run_land(ctx):
                 else str(exc)
             )
             transaction.save(last_error=reason, error=message)
-            # The owner still sees the stop once, but a resume repairs the check on the
-            # worker's side while the same branch and pull request can take the fix.
-            resume = (
-                "fix" if reason == "land_base_update_failed" and transaction.resume_fix() else None
+            # A failed update check may also be repaired on a published PR. A moved
+            # base can start over only before publication.
+            repair = reason == "land_base_update_failed" or (
+                reason == "land_base_moved" and restartable_base_stop(transaction.current(), reason)
             )
+            resume = "fix" if repair and transaction.resume_fix() else None
             return _stop(ctx.jobs, ctx.job, reason, message, resume_stage=resume)
