@@ -27,6 +27,8 @@ All keys shown above except `max_reviews` and `max_checks` are required. The thr
 
 `check_slots` is optional and absent by default. When it is a positive integer, at most that many check commands run at once across every job of the host, the agent's [`check --run-command`](commands.md#check) and the [base update](#base-update) check included. A command waits for a free slot before it starts, so the wait is outside `rpc_timeout`. Each slot is an `fcntl` lock on a file under `taskwatch/state/check-slots/`; the operating system releases the lock when the holding process dies, so a killed or timed-out holder never keeps a slot. While an open attempt waits, it refreshes the job evidence every third of `stall_seconds`, so a queue longer than the stall limit is not a stall and spends no recovery; the wait checks the job again while it holds the lock, so a cancelled or replaced job releases the slot without running its check. Without the key every check command starts at once, as before. The `init` draft omits this optional key.
 
+The same pool also admits [heavy commands](#heavy-commands) when that feature is enabled.
+
 `install_command` is optional and defaults to `null`; optional `install_commands` selects hooks by repository identity instead. [Host install command](#host-install-command) owns their host-only argv contract, selection, frozen identity and explicit retry rules.
 
 `land_base_update` is optional and defaults to `true`; [Base update](#base-update) owns when landing updates a moved default branch.
@@ -41,6 +43,18 @@ In `review_command` (and only there), an argument that is exactly `{guidelines}`
 "review_command": ["python3", "-m", "taskwatch.reviewer_launch", "--agent", "/srv/example/reviewer.md",
                    "--guidelines", "{guidelines}", "--review", "{review}"]
 ```
+
+### Heavy commands
+
+Set `"heavy_commands": ["vitest", "playwright", "pytest"]` to share the host's `check_slots` with commands launched by workers and reviewers. The list must be nonempty and contain bare executable names, not paths or arguments, and `check_slots` must be set. Omitting the list leaves PATH and checks unchanged. A host with `check_slots: 2` shares two slots between checks and heavy commands; waiting for the model does not take one.
+
+In work, fix and review (RPC or print), taskwatch prepends a per-job shim directory to PATH. It wraps listed executables and recognizes `npx`, `npm exec`, `npm test`/`npm t`, `npm run <script>`, and `poetry run` (including `poetry run python -m pytest`). npm scripts are matched by command name in the nearest `package.json`; a leading `--prefix` or `-C` selects the lookup directory. Help, version and unrelated commands pass through. Setup, scheduled checks and landing do not get this PATH. Absolute or relative executable paths, `python -m pytest` directly, `uv run pytest`, and environments that put another executable ahead of the shim can bypass it.
+
+A heavy run waits for a free slot and for `load1` to fall below the logical CPU count. An unavailable load reading does not block admission. The one-minute load average can lag by a minute or two after a run, leaving a free slot idle. After 30 minutes only the load gate expires; ordinary commands keep waiting for a slot. Queued and running commands refresh attempt evidence, and a replaced attempt cannot keep waiting or running its direct child. This does not extend the RPC idle limit: a single tool call that emits no progress frames can still time out under `rpc_timeout`.
+
+The slot is held until the command exits. Wrapped commands and checks in a slot set `TASKWATCH_SLOT_HELD=1` and cap Vitest via `VITEST_MAX_WORKERS` at two. A wrapped Playwright invocation lowers explicit numeric `--workers` or `-j` arguments above two; it leaves percentages, defaults and flags embedded inside a package script alone. A nested wrapper or `check --run-command` that inherits the marker does not take another slot. If the marker is dropped and the pool is still full after 30 minutes, a nested wrapper may run without another lock, but only if Linux `/proc` confirms that an ancestor holds a slot in the same pool. This case is logged as `borrowed_slot`; if ownership cannot be verified, the wrapper keeps waiting.
+
+After a week, compare `logs/heavy.log` with worker commands to find bypasses. Each log line includes the command name, wait and run seconds, starting `load1`, and exit code; sum waits per job and compare jobs completed per day and median start-to-merge time against a comparable week before enabling the setting. Treat lower throughput or higher median completion time as a reason to investigate, even if load improves. Also compare the share of samples with load5 above the CPU count, CPU seconds per job, and approval stops and check reruns caused by cut-off commands.
 
 ### Worker execution
 

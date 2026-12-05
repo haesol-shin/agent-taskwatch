@@ -1169,6 +1169,30 @@ def test_check_slots_rejects_nonpositive_noninteger_values(tmp_path, value):
         load_job_config(root)
 
 
+def test_heavy_commands_are_opt_in(tmp_path):
+    root = tmp_path / "root"
+    path = host_config(root)
+    assert "heavy_commands" not in json.loads(path.read_text())
+    assert load_job_config(root).heavy_commands is None
+    host_config(root, check_slots=2, heavy_commands=["vitest", "pytest"])
+    assert load_job_config(root).heavy_commands == ("vitest", "pytest")
+
+
+def test_heavy_commands_need_check_slots(tmp_path):
+    root = tmp_path / "root"
+    host_config(root, heavy_commands=["pytest"])
+    with pytest.raises(ValueError, match="heavy_commands requires check_slots"):
+        load_job_config(root)
+
+
+@pytest.mark.parametrize("value", [None, "pytest", [], [1], ["../pytest"], ["pytest -q"], ["."]])
+def test_heavy_commands_reject_invalid_names(tmp_path, value):
+    root = tmp_path / "root"
+    host_config(root, check_slots=2, heavy_commands=value)
+    with pytest.raises(ValueError, match="heavy_commands"):
+        load_job_config(root)
+
+
 # --- the landing flow settings ---------------------------------------------------------------
 
 

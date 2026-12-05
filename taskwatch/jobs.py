@@ -214,6 +214,7 @@ class JobConfig:
     print_review_command: tuple[str, ...] | None = None
     # Per repository identity: steps that run in a new job worktree before the worker starts.
     worktree_setup_commands: Mapping[str, tuple[Mapping, ...]] | None = None
+    heavy_commands: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -411,6 +412,18 @@ def _check_slots(value: object) -> int:
     return value
 
 
+def _heavy_commands(obj: dict, check_slots: int | None) -> tuple[str, ...] | None:
+    if "heavy_commands" not in obj:
+        return None
+    names = obj["heavy_commands"]
+    _strings(names, "heavy_commands", nonempty=True)
+    if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", name) for name in names):
+        raise ValueError("heavy_commands needs bare command names")
+    if check_slots is None:
+        raise ValueError("heavy_commands requires check_slots")
+    return tuple(dict.fromkeys(names))
+
+
 def _max_checks(value: object) -> int:
     if type(value) is not int or value < 1:
         raise ValueError("max_checks must be a positive integer")
@@ -463,6 +476,7 @@ def load_job_config(root: Path) -> JobConfig:
         "land_base_update",
         "land_command_timeout",
         "check_slots",
+        "heavy_commands",
         "ci_before_review",
         "merge_method",
         "ci_fix_max",
@@ -562,6 +576,7 @@ def load_job_config(root: Path) -> JobConfig:
         max_checks,
         print_review_command,
         _worktree_setup_commands(obj.get("worktree_setup_commands")),
+        _heavy_commands(obj, check_slots),
     )
 
 

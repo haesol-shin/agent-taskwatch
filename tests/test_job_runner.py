@@ -503,6 +503,37 @@ def test_waiting_for_a_slot_is_outside_the_check_timeout(env, tmp_path):
     assert problems == [] and record["exit_code"] == 0
 
 
+@pytest.mark.parametrize("inherited", [False, True])
+def test_a_check_marks_its_slot_without_retaking_an_inherited_slot(env, monkeypatch, inherited):
+    env.seed({})
+    env.put("work")
+    monkeypatch.delenv("TASKWATCH_SLOT_HELD", raising=False)
+    monkeypatch.setenv("VITEST_MAX_WORKERS", "5")
+    probe = "import os; print(os.getenv('TASKWATCH_SLOT_HELD'), os.getenv('VITEST_MAX_WORKERS'))"
+    command = [sys.executable, "-c", probe]
+    log = env.tmp / "check.log"
+    off = _slot_ctx(env, 1, command)
+    assert job_runner._run_command(off, log)[1] == []
+    assert log.read_text() == "None 5\n"
+    ctx = _slot_ctx(env, 1, command, heavy_commands=("vitest",))
+    holder = None
+    if inherited:
+        monkeypatch.setenv("TASKWATCH_SLOT_HELD", "1")
+        holder = _hold_slot(ctx)
+
+        # Fail rather than hanging the test if the nested check tries to re-acquire.
+        def unexpected(ctx):
+            pytest.fail("nested check attempted to acquire a second slot")
+
+        monkeypatch.setattr(job_runner, "_acquire_slot", unexpected)
+    try:
+        assert job_runner._run_command(ctx, log)[1] == []
+        assert log.read_text() == "1 2\n"
+    finally:
+        if holder is not None:
+            _kill(holder)
+
+
 def test_a_slot_wait_longer_than_the_stall_limit_is_not_a_stall(env):
     env.seed({})
     env.put("work")
