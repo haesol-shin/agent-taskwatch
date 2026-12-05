@@ -1,13 +1,15 @@
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from taskwatch import job_runner
 from taskwatch.fingerprint import uncommitted_changes
 from taskwatch.job_env import job_environment
 from taskwatch.jobs import load_job_config
-from tests.git_fixture import make_repo
+from tests.git_fixture import git, make_repo
 from tests.test_job_delivery import write_config
 from tests.test_job_runner import GIT, GOOD_FILES, PASS, Env, work_turn
 
@@ -62,6 +64,75 @@ def test_worker_and_check_get_the_configured_environment(tmp_path, monkeypatch):
     assert (env.folder() / "work" / "worker.txt").read_text() == "set"
     assert env.run("check", check_command=_probe("set")) == 0
     assert env.get().stage == "review"
+
+
+@pytest.mark.parametrize("stage", ["work", "fix", "review", "check", "land"])
+def test_shim_path_is_only_for_agent_stages(tmp_path, monkeypatch, stage):
+    env = Env(tmp_path, monkeypatch)
+    shims = str(env.folder() / "shims")
+    monkeypatch.setenv("PATH", "/bin")
+    ctx = job_runner.Ctx(
+        env.jobs, env.config, replace(env.get(), stage=stage), env.folder(), tmp_path
+    )
+    assert ctx.env["PATH"] == "/bin"
+    config = replace(env.config, check_slots=1, heavy_commands=("vitest",))
+    ctx = replace(ctx, config=config)
+    if stage in {"work", "fix", "review"}:
+        assert ctx.env["PATH"] == f"{shims}:/bin"
+        monkeypatch.setenv("PATH", f"{shims}:/bin")
+        assert ctx.env["PATH"] == f"{shims}:/bin"
+    else:
+        monkeypatch.setenv("PATH", f"{shims}:/bin")
+        assert ctx.env["PATH"] == "/bin"
+
+
+def _heavy_tool(tmp_path, monkeypatch):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    tool = tools / "test-tool"
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    return tool
+
+
+def test_print_worker_gets_the_real_shim_on_path(tmp_path, monkeypatch):
+    _heavy_tool(tmp_path, monkeypatch)
+    env = Env(tmp_path, monkeypatch)
+    env.config = replace(
+        env.config,
+        check_slots=1,
+        heavy_commands=("test-tool",),
+        worker_command=(
+            sys.executable,
+            "-c",
+            "import shutil, sys; sys.stdin.read(); print(shutil.which('test-tool'))",
+        ),
+    )
+    assert env.run("work", worker_mode="print") == 0
+    stdout = env.folder() / "logs" / f"work-a{env.attempt}.stdout"
+    assert stdout.read_text().strip() == str(env.folder() / "shims/test-tool")
+    assert "Heavy test commands may wait" in (env.folder() / "WORKFLOW.md").read_text()
+
+
+def test_adopted_worktree_setup_does_not_receive_the_shim_path(tmp_path, monkeypatch):
+    real = _heavy_tool(tmp_path, monkeypatch)
+    repo = make_repo(tmp_path)
+    env = Env(tmp_path, monkeypatch, review="code", target=repo)
+    worktree = env.folder() / "worktree"
+    git(repo, "worktree", "add", "-b", "agent/setup", str(worktree))
+    shims = env.folder() / "shims"
+    shims.mkdir()
+    shim = shims / real.name
+    shim.write_text("#!/bin/sh\nexit 99\n")
+    shim.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
+    env.config = replace(env.config, check_slots=1, heavy_commands=(real.name,))
+    env.scenario([work_turn()])
+    setup = [{"cwd": ".", "argv": ["test-tool"]}]
+    assert env.run("work", workspace_state="prepared", setup_steps=setup) == 0
+    assert (env.folder() / "logs/setup.done").is_file()
+    assert not (env.jobs.state.dir / "check-slots").exists()
 
 
 def test_check_without_the_environment_does_not_see_it(tmp_path, monkeypatch):

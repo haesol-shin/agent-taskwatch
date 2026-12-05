@@ -26,6 +26,7 @@ from . import (
     agent_process,
     brief,
     choices,
+    heavy,
     job_findings,
     job_text,
     job_workspace,
@@ -127,7 +128,10 @@ class Ctx:
 
     @property
     def env(self) -> dict[str, str]:
-        return job_environment(self.config.env, private_tmp=self.config.private_tmp)
+        env = job_environment(self.config.env, private_tmp=self.config.private_tmp)
+        if self.config.heavy_commands:
+            heavy.set_path(env, self.folder / "shims", enabled=self.stage in heavy.AGENT_STAGES)
+        return env
 
 
 def run_job(jobs: Jobs, config: JobConfig, job_id: str, attempt: int) -> int:
@@ -278,11 +282,14 @@ def _stop(
 
 def _context(jobs: Jobs, config: JobConfig, job: JobState) -> Ctx:
     folder = jobs.folder(job)
+    env = job_environment(config.env, private_tmp=config.private_tmp)
+    if config.heavy_commands:
+        heavy.set_path(env, folder / "shims", enabled=False)
     workspace, described = _workspace(
         job,
         folder,
         config,
-        job_environment(config.env, private_tmp=config.private_tmp),
+        env,
         jobs,
     )
     ctx = Ctx(jobs, config, replace(job, workspace=str(workspace), **described), folder, workspace)
@@ -290,7 +297,21 @@ def _context(jobs: Jobs, config: JobConfig, job: JobState) -> Ctx:
     recorded = job.guideline_hashes
     if recorded is not None and recorded != hashes and not _same_guides(recorded, hashes, folder):
         raise InputsChanged("a copied review profile does not match its recorded hash")
-    _apply(ctx, lambda j: {"workspace": str(workspace), "guideline_hashes": hashes, **described})
+
+    def ready(current: JobState) -> dict:
+        if config.heavy_commands and ctx.stage in heavy.AGENT_STAGES:
+            heavy.write_shims(
+                folder / "shims",
+                workspace,
+                env,
+                jobs.state.root,
+                current.id,
+                current.attempt,
+                config.heavy_commands,
+            )
+        return {"workspace": str(workspace), "guideline_hashes": hashes, **described}
+
+    _apply(ctx, ready)
     return ctx
 
 
@@ -502,6 +523,12 @@ def _language_lines(config: JobConfig) -> list[str]:
     return [f"Write the `summary` of each finding and the items of `not_checked` in {name}."]
 
 
+_HEAVY_RULE = (
+    "Heavy test commands may wait for a host slot and for load to drop;"
+    " give them no timeout, and do not interrupt or retry them while they wait."
+)
+
+
 def _workflow(ctx: Ctx) -> str:
     job = ctx.job
     progress = ctx.folder / job.progress
@@ -513,6 +540,7 @@ def _workflow(ctx: Ctx) -> str:
         if name
         else ""
     )
+    heavy_rule = f"- {_HEAVY_RULE}\n" if ctx.config.heavy_commands else ""
     return f"""# Workflow for job {job.id} ({job.review})
 
 Work only in the workspace: {ctx.workspace}
@@ -549,7 +577,7 @@ Work inputs:
   committed result, through the End command with `--run-command` and no timeout: a passing one
   is reused instead of run again while the result, intent, spec and guidelines do not change.
   Otherwise the check step runs it and keeps the output as the evidence.
-{card_language}- If you delegate to subagents, wait until each one finished.
+{heavy_rule}{card_language}- If you delegate to subagents, wait until each one finished.
 
 {_job_type_text(job)}
 
@@ -632,6 +660,8 @@ def _agent_message(ctx: Ctx, resumed: bool) -> str:
             "step reuses it instead of running the command again. Do not run the check command a",
             "second time.",
         ]
+        if ctx.config.heavy_commands:
+            lines.append(_HEAVY_RULE)
     for path in job.inputs.get("work", []):
         lines.append(f"Work input: {path}")
     lines += _amend_lines(job)
@@ -1617,8 +1647,13 @@ def _slot_paths(ctx: Ctx) -> list[Path]:
     return [ctx.jobs.state.dir / "check-slots" / f"{index}.lock" for index in range(count)]
 
 
-def _acquire_slot(ctx: Ctx) -> int | None:
-    """Wait for a free check slot and return the descriptor holding it, or None with no limit.
+def _acquire_slot(
+    ctx: Ctx,
+    admit: Callable[[], bool] | None = None,
+    *,
+    borrow: Callable[[list[Path]], bool] | None = None,
+) -> int | None:
+    """Wait for a check slot; return its descriptor, or None if unlimited or already covered.
 
     The lock is an fcntl lock on a slot file, so the operating system releases it when this
     process dies and a killed holder never keeps the host limit. Waiting happens before the
@@ -1627,6 +1662,9 @@ def _acquire_slot(ctx: Ctx) -> int | None:
     job. The wait checks the job on each polling interval and once more while it holds the lock,
     because the slot can free between two beats; a job that was cancelled or replaced releases
     the slot and stops with StaleAttempt instead of running its check.
+
+    An optional admission predicate gates lock attempts. When the pool is busy, a nested
+    caller may verify it already has an ancestor's slot and proceed without another lock.
     """
     paths = _slot_paths(ctx)
     if not paths:
@@ -1638,7 +1676,7 @@ def _acquire_slot(ctx: Ctx) -> int | None:
     beat_at = now + every
     check_at = now + WATCH_EVERY
     while True:
-        for path in paths:
+        for path in paths if admit is None or admit() else ():
             fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1650,9 +1688,11 @@ def _acquire_slot(ctx: Ctx) -> int | None:
                 raise StaleAttempt
             return fd
         now = time.monotonic()
-        if step and now >= check_at:
-            if _stale(ctx):
+        if now >= check_at:
+            if step and _stale(ctx):
                 raise StaleAttempt
+            if borrow is not None and borrow(paths):
+                return None
             check_at = now + WATCH_EVERY
         if step and now >= beat_at:
             if not _evidence(ctx):
@@ -1678,7 +1718,12 @@ def _run_command(ctx: Ctx, log: Path) -> tuple[dict, list[str]]:
     code, problems = -1, []
     slot = None
     try:
-        slot = _acquire_slot(ctx)
+        inherited = ctx.config.heavy_commands and os.environ.get(heavy.SLOT_HELD) == "1"
+        if not inherited:
+            slot = _acquire_slot(ctx)
+        env = ctx.env
+        if ctx.config.heavy_commands and (inherited or slot is not None):
+            heavy.mark_slot(env)
         with log.open("wb") as out:
             proc = subprocess.Popen(
                 ctx.job.check_command,
@@ -1687,7 +1732,7 @@ def _run_command(ctx: Ctx, log: Path) -> tuple[dict, list[str]]:
                 stdout=out,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env=ctx.env,
+                env=env,
             )
             try:
                 code = proc.wait(timeout=ctx.config.rpc_timeout)
