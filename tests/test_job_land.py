@@ -4650,3 +4650,141 @@ def test_a_shared_changelog_counts_only_without_the_union_driver(
     seen = watch_ci(monkeypatch, lab)
     land_in_process(lab)
     assert (seen[0]["free"], seen[0]["marker"] is not None) == (released, released)
+
+
+# --- a base conflict goes back to the same job's fix --------------------------------------------
+
+CONFLICT_HOST = {"land_conflict_fix": {"github.com/sample/project": True}}
+
+
+def land_once(lab):
+    job = lab.put("land")
+    return run_job(lab.jobs, load_job_config(lab.root), job.id, job.attempt)
+
+
+def test_a_base_conflict_reaches_fix_in_the_same_job_without_an_owner_stop(make):
+    lab = make(window=30, host=CONFLICT_HOST)
+    path = "config~deadbee"
+    lab.accept({path: "result\n"})
+    main = lab.advance_remote_file(path, "main\n")
+    assert land_once(lab) == 0
+    job = lab.get()
+    assert (job.stage, job.resume_stage, job.wait_reason) == ("fix", "fix", "")
+    assert "user_wait" not in [event.get("type") for event in job.events]
+    state = lab.land()
+    assert (state["base_conflict"]["M"], state["base_conflict"]["paths"]) == (main, [path])
+    assert [(r["reason"], r["phase"]) for r in state["returns"]] == [("ci_failed", "base")]
+    cleaned_forge(lab)
+
+    lab.scenario(
+        [
+            {
+                "run": [
+                    [
+                        "git",
+                        "merge",
+                        "-X",
+                        "theirs",
+                        "-m",
+                        "fix(x): merge main",
+                        "-m",
+                        "- Resolve the conflict",
+                        "origin/main",
+                    ]
+                ],
+                "reply": "Merged main and resolved the conflict.",
+            },
+            {"reply": f"{CODE_PASS}\nNo findings."},
+        ]
+    )
+    checked = lab.drive(lambda j: len(j.checks) >= 2 and j.stage != "check")
+    # Main's own commit "external change" breaks the message rules; the range starts at M.
+    assert list(checked.checks[-1]["problems"]) == [] and checked.base == main
+    prompt = next(p for p in lab.prompts() if "This is a fix round." in p)
+    assert f"moved to {main}" in prompt and path in prompt
+    assert f"Merge {main} into this branch with one merge commit" in prompt
+
+
+def test_a_base_conflict_without_the_key_still_waits_for_the_owner(make):
+    lab = make(window=30)
+    lab.accept({"config~deadbee": "result\n"})
+    lab.advance_remote_file("config~deadbee", "main\n")
+    job = lab.park("land_base_moved")
+    assert "base_conflict" not in job.land_state and "returns" not in job.land_state
+    assert job.resume_stage == "fix"
+
+
+@pytest.mark.parametrize(
+    ("decided", "stage"),
+    [
+        ({}, "fix"),
+        ({"pr": {"number": 17}}, "fix"),
+        ({"pr": {"number": 17}, "returns": [{"reason": "ci_failed"}] * 2}, "user_wait"),
+        ({"S": "a" * 40}, "user_wait"),
+        ({"merge_intent": True}, "user_wait"),
+    ],
+)
+def test_a_base_conflict_returns_to_fix_only_while_the_same_pr_takes_it(
+    make, monkeypatch, decided, stage
+):
+    lab = make(host=CONFLICT_HOST)
+    lab.accept()
+    job = lab.put("land", land_state={**lab.land(), **decided})
+
+    def stop(self):
+        self.save(base_conflict={"M": "b" * 40, "paths": ["a.txt"]})
+        raise job_land.LandStop(
+            "land_base_moved", "automatic base update conflicts: a.txt", conflict=True
+        )
+
+    monkeypatch.setattr(job_land.Transaction, "run", stop)
+    ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+    assert job_land.run_land(ctx) == (0 if stage == "fix" else 1)
+    stopped = lab.get()
+    assert stopped.stage == stage
+    assert stopped.wait_reason == ("" if stage == "fix" else "land_base_moved")
+    spent = [r["reason"] for r in stopped.land_state.get("returns", ())].count("ci_failed")
+    assert spent == len(decided.get("returns", ())) + (stage == "fix")
+
+
+@pytest.mark.parametrize(("host", "merged"), [(CONFLICT_HOST, True), ({}, False)])
+def test_a_committed_union_changelog_merges_cleanly_only_with_the_key(make, host, merged):
+    lab = make(window=30, host=host)
+    lab.accept({"CHANGELOG.md": "- mine\n"})
+    lab.advance_remote_file(".gitattributes", "CHANGELOG.md merge=union\n")
+    lab.advance_remote_file("CHANGELOG.md", "- theirs\n")
+    if not merged:
+        lab.park("land_base_moved")
+        return
+    lab.finish()
+    text = git(lab.bare, "show", f"{lab.land()['S']}:CHANGELOG.md")
+    assert sorted(text.splitlines()) == ["- mine", "- theirs"]
+
+
+@pytest.mark.parametrize(
+    ("version", "enabled", "expected"),
+    [
+        ("git version 2.39.5", True, []),
+        ("git version 2.40.0", True, ["--attr-source=M"]),
+        ("git version 2.47.3", True, ["--attr-source=M"]),
+        ("git version 2.47.3", False, []),
+        ("git version 3.0.1 (Apple Git-1)", True, ["--attr-source=M"]),
+        ("git version unknown", True, []),
+    ],
+)
+def test_the_attribute_source_needs_the_key_and_git_2_40(version, enabled, expected):
+    stub = SimpleNamespace(conflict_fix=lambda: enabled, command=lambda argv: version)
+    assert job_land.Transaction.attr_source(stub, "M") == expected
+
+
+def test_a_busy_repository_lock_returns_the_landing_to_the_queue(make):
+    lab = make()
+    lab.accept()
+    job = lab.put("land")
+    ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+    with (lab.repo / ".git" / "taskwatch-land.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert job_land.run_land(ctx) == 0
+    queued = lab.get()
+    assert (queued.stage, queued.wait_reason, queued.error) == ("land", "", "")
+    assert queued.ended_at > 0 and queued.retry_not_before > time.time()

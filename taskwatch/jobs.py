@@ -218,6 +218,9 @@ class JobConfig:
     # Per repository identity: the reviewed landing releases the repository lock during its
     # CI wait when no other landing job changes the same files. Omitted keeps the lock held.
     land_concurrent_ci: Mapping[str, bool] | None = None
+    # Per repository identity: a base conflict at landing returns to fix in the same job and
+    # CHANGELOG merges follow the committed attributes. Omitted keeps the owner stop.
+    land_conflict_fix: Mapping[str, bool] | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -227,6 +230,7 @@ class JobConfig:
             "ci_fix_max",
             "worktree_setup_commands",
             "land_concurrent_ci",
+            "land_conflict_fix",
         ):
             if getattr(self, name) is not None:
                 object.__setattr__(self, name, _freeze(getattr(self, name)))
@@ -398,6 +402,12 @@ def _land_concurrent_ci(value: object) -> bool:
     return value
 
 
+def _land_conflict_fix(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("land_conflict_fix must be true or false")
+    return value
+
+
 def _merge_method(value: object) -> str:
     if value not in MERGE_METHODS:
         raise ValueError(f"merge_method must be one of: {', '.join(MERGE_METHODS)}")
@@ -493,6 +503,7 @@ def load_job_config(root: Path) -> JobConfig:
         "max_checks",
         "worktree_setup_commands",
         "land_concurrent_ci",
+        "land_conflict_fix",
     } != {
         "version",
         "slots",
@@ -591,6 +602,7 @@ def load_job_config(root: Path) -> JobConfig:
         _repository_settings(
             obj.get("land_concurrent_ci"), "land_concurrent_ci", _land_concurrent_ci
         ),
+        _repository_settings(obj.get("land_conflict_fix"), "land_conflict_fix", _land_conflict_fix),
     )
 
 

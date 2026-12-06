@@ -19,6 +19,8 @@ from .checks import message_problems
 from .jobs import _json_value
 
 MAX_BASE_UPDATES = 3
+CONFLICT_PATHS = 50  # conflict paths kept for the fix prompt
+BUSY_RETRY_SECONDS = 30  # a landing that finds the repository lock busy tries again after this
 # premerge: the base moved, so publication, CI and the bot gate run again under one bound.
 BASE_UPDATED = object()
 # The only body a draft PR carries before the reviewed text exists.
@@ -46,8 +48,10 @@ BODY_LINK = re.compile(
 
 
 class LandStop(Exception):
-    def __init__(self, reason, message, *, fixable=False):
+    def __init__(self, reason, message, *, fixable=False, conflict=False):
         self.reason = reason
+        # A base update that conflicts, which `land_conflict_fix` sends back to fix.
+        self.conflict = conflict
         # A failed CI conclusion the worker can fix on the same branch, not a timeout or an
         # unregistered check.
         self.fixable = fixable
@@ -752,6 +756,48 @@ class Transaction:
         self.state = state
         raise Routed
 
+    def return_for_base_conflict(self, message):
+        """Send a base conflict back to the same job's fix; False when the stop stays.
+
+        The rule is `resume_fix`'s, and the round spends the CI fix budget like a failed CI.
+        The return record and the transition to fix are one compare-and-set.
+        """
+        from .job_runner import StaleAttempt, _cas, _event
+
+        if not self.resume_fix():
+            return False
+        record = self.return_record("ci_failed", message, "base")
+        self.reset_ci_window()
+        conflict = {**self.state["base_conflict"], "at": time.time()}
+        state = {
+            **self.state,
+            "returns": [*self.state.get("returns", ()), record],
+            "base_conflict": conflict,
+        }
+        if not _cas(
+            self.ctx.jobs,
+            self.ctx.job,
+            {"land"},
+            lambda j: {
+                "land_state": state,
+                "stage": "fix",
+                "resume_stage": "fix",
+                "ended_at": time.time(),
+                "error": message,
+                "events": _event(
+                    j,
+                    type="base_conflict",
+                    reason="land_base_moved",
+                    pr=record["pr"],
+                    round=record["round"],
+                    message=message,
+                ),
+            },
+        ):
+            raise StaleAttempt
+        self.state = state
+        return True
+
     def ci_failure_detail(self, round_no):
         """The failing checks of the saved CI evidence and the log tails of failed Actions jobs.
 
@@ -1081,12 +1127,31 @@ class Transaction:
     def base_update_enabled(self):
         return bool(self.state.get("base_update_enabled", self.ctx.config.land_base_update))
 
+    def conflict_fix(self):
+        return bool((self.ctx.config.land_conflict_fix or {}).get(self.repo.identity.lower()))
+
+    def attr_source(self, main):
+        """Git's option to read attributes from main's commit; none before Git 2.40.
+
+        With it a committed `CHANGELOG.md merge=union` decides the merge whatever the target
+        checkout holds.
+        """
+        if not self.conflict_fix():
+            return []
+        words = self.command(["git", "--version"]).split()
+        try:
+            version = tuple(int(part) for part in words[2].split(".")[:2])
+        except (IndexError, ValueError):
+            return []
+        return [f"--attr-source={main}"] if version >= (2, 40) else []
+
     def merge_tree(self, base, main, result):
         """The three-way tree of result onto main, or Git's conflict paths."""
         try:
             out = self.command(
                 [
                     "git",
+                    *self.attr_source(main),
                     "merge-tree",
                     "--write-tree",
                     "--name-only",
@@ -1125,7 +1190,13 @@ class Transaction:
         tree, conflicts = self.merge_tree(self.state["B"], main, result)
         if conflicts is not None:
             detail = self.names(conflicts) if conflicts else "no merged tree"
-            raise LandStop("land_base_moved", "automatic base update conflicts: " + detail)
+            if self.conflict_fix():
+                self.save(base_conflict={"M": main, "paths": conflicts[:CONFLICT_PATHS]})
+            raise LandStop(
+                "land_base_moved",
+                "automatic base update conflicts: " + detail,
+                conflict=self.conflict_fix(),
+            )
         return tree
 
     def link_dependencies(self, path):
@@ -2384,16 +2455,24 @@ def post_merge_problems(evidence):
 
 
 def run_land(ctx):
-    from .job_runner import _stop
+    from .job_runner import _apply, _stop
 
     key = job_workspace.repository_key(ctx.job.target, ctx.env)
     with (Path(key) / "taskwatch-land.lock").open("a") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return _stop(
-                ctx.jobs, ctx.job, "land_repository_busy", "repository landing lock is held"
+            # The scan can launch this job in the window where another landing retakes the
+            # lock, so the job goes back to the repository queue instead of the owner.
+            _apply(
+                ctx,
+                lambda j: {
+                    "ended_at": time.time(),
+                    "error": "",
+                    "retry_not_before": time.time() + BUSY_RETRY_SECONDS,
+                },
             )
+            return 0
         transaction = Transaction(ctx, lock.fileno())
         try:
             transaction.run()
@@ -2414,6 +2493,8 @@ def run_land(ctx):
                 else str(exc)
             )
             transaction.save(last_error=reason, error=message)
+            if getattr(exc, "conflict", False) and transaction.return_for_base_conflict(message):
+                return 0
             # A failed update check may also be repaired on a published PR. A moved
             # base can start over only before publication.
             repair = reason == "land_base_update_failed" or (

@@ -395,3 +395,59 @@ def test_f6_a_bare_word_outside_a_root_is_not_a_path(rnd):
         roots=(str(rnd.repo),),
     )
     assert not any(r.startswith("F6:") for r in scope.reasons)
+
+
+def conflict_merge(rnd: Round) -> tuple[str, str]:
+    """Main moves with a conflicting a.py and a large new file; the fix merges it, keeping ours."""
+    git(rnd.repo, "checkout", "-q", "-b", "moved", rnd.base)
+    moved = commit(rnd.repo, {"a.py": "other\n", "big.txt": lines(500)}, "feat: main moves")
+    git(rnd.repo, "checkout", "-q", "main")
+    git(rnd.repo, "merge", "-q", "--no-edit", "-X", "ours", moved)
+    return moved, git(rnd.repo, "rev-parse", "HEAD")
+
+
+def test_a_merge_of_the_conflicting_main_reads_only_how_the_conflict_was_resolved(rnd):
+    moved, head = conflict_merge(rnd)
+    prior = [review(rnd.first, rnd.base)]
+    kwargs = {"fingerprint": head, "approval_scope": "", "prior": prior}
+    scope = review_delta.decide(rnd.repo, os.environ, base=moved, conflict_base=moved, **kwargs)
+    assert (scope.mode, scope.reasons, scope.remerge) == ("delta", (), head)
+    assert scope.files == ("a.py",) and "big.txt" not in scope.stat
+    text = "\n".join(review_delta.message_lines(scope, 2, []))
+    assert f"git show --remerge-diff {head}" in text and scope.record()["remerge"] == head
+    # The same result without the named conflict is today's rule: a moved base reads everything.
+    plain = review_delta.decide(rnd.repo, os.environ, base=moved, **kwargs)
+    assert plain.mode == "full" and plain.remerge == ""
+    assert any(reason.startswith("F3:") for reason in plain.reasons)
+
+
+def test_commits_after_the_conflict_merge_join_its_resolution(rnd):
+    moved, merged = conflict_merge(rnd)
+    head = commit(rnd.repo, {"c.py": "late\n"}, "fix: after the merge")
+    scope = review_delta.decide(
+        rnd.repo,
+        os.environ,
+        base=moved,
+        fingerprint=head,
+        approval_scope="",
+        prior=[review(rnd.first, rnd.base)],
+        conflict_base=moved,
+    )
+    assert (scope.mode, scope.remerge, scope.files) == ("delta", merged, ("a.py", "c.py"))
+    assert scope.new_files == ("c.py",)
+
+
+def test_a_rebase_instead_of_the_merge_keeps_the_full_review(rnd):
+    moved, _ = conflict_merge(rnd)
+    git(rnd.repo, "reset", "-q", "--hard", rnd.first)
+    head = commit(rnd.repo, {"a.py": lines(20).replace("a3", "x")}, "fix: not a merge")
+    scope = review_delta.decide(
+        rnd.repo,
+        os.environ,
+        base=moved,
+        fingerprint=head,
+        approval_scope="",
+        prior=[review(rnd.first, rnd.base)],
+        conflict_base=moved,
+    )
+    assert scope.mode == "full" and scope.remerge == ""
