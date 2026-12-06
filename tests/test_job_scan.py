@@ -1418,7 +1418,8 @@ def test_landing_serializes_common_repository_but_not_independent_work(
     assert board.get(first).unit == ""
 
 
-def test_a_draft_ci_wait_does_not_reserve_the_repository(tmp_path: Path) -> None:
+@pytest.mark.parametrize("marker", ["draft_unlocked", "unlocked"])
+def test_an_unlocked_ci_wait_does_not_reserve_the_repository(tmp_path: Path, marker: str) -> None:
     board = Board(tmp_path, slots=3)
     repo = make_repo(tmp_path)
     first = board.add(target=str(repo))
@@ -1429,8 +1430,23 @@ def test_a_draft_ci_wait_does_not_reserve_the_repository(tmp_path: Path) -> None
     assert board.get(second).wait_reason == "repository"
 
     landing = board.get(first)
-    board.set(first, land_state={**landing.land_state, "draft_unlocked": landing.attempt})
+    board.set(first, land_state={**landing.land_state, marker: landing.attempt})
     assert board.scan() == [second]
+
+
+def test_a_landing_that_took_the_lock_back_reserves_the_repository_again(tmp_path: Path) -> None:
+    board = Board(tmp_path, slots=3)
+    repo = make_repo(tmp_path)
+    first = board.add(target=str(repo))
+    second = board.add(target=str(repo))
+    for identifier in (first, second):
+        board.set(identifier, stage="land")
+    assert board.scan() == [first]
+
+    landing = board.get(first)
+    board.set(first, land_state={**landing.land_state, "unlocked": 0})
+    assert board.scan() == []
+    assert board.get(second).wait_reason == "repository"
 
 
 def test_ci_fix_releases_land_only_after_the_old_service_exits(tmp_path: Path) -> None:

@@ -4491,3 +4491,162 @@ def test_amend_before_publication_clears_the_landing_state_and_routes_like_check
     assert (amended.stage, dict(amended.land_state)) == ("fix", {})
     assert "return" not in amended.events[-1]
     assert lab.writes() == []
+
+
+# --- releasing the repository while a landing only waits on CI ---------------------------------
+
+CONCURRENT_HOST = {"land_concurrent_ci": {"github.com/sample/project": True}}
+
+
+def lock_probe(lab):
+    path = lab.repo / ".git" / "taskwatch-land.lock"
+
+    def available() -> bool:
+        with path.open("a") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    return available
+
+
+def land_in_process(lab):
+    """Run the landing in this process, so the patched methods apply to it."""
+    job = lab.put("land")
+    code = run_job(lab.jobs, load_job_config(lab.root), job.id, job.attempt)
+    assert code == 0, (lab.get().wait_reason, lab.get().error)
+    assert lab.get().stage == "deliver_pending"
+
+
+def watch_ci(monkeypatch, lab, *, first=None):
+    """Record the lock, the marker and the head at each CI observation of the landing."""
+    available = lock_probe(lab)
+    observe = job_land.Transaction.observe_ci
+    seen = []
+
+    def watch(tx):
+        seen.append(
+            {"free": available(), "marker": tx.state.get("unlocked"), "head": tx.state["H"]}
+        )
+        if first and len(seen) == 1:
+            first()
+        return observe(tx)
+
+    monkeypatch.setattr(job_land.Transaction, "observe_ci", watch)
+    return seen
+
+
+def other_landing(lab, tmp_path, monkeypatch, files):
+    """Another landing job of the repository: a worktree whose result changes these files."""
+    tree = tmp_path / "other-tree"
+    base = git(lab.repo, "rev-parse", "main")
+    git(lab.repo, "worktree", "add", "-b", "other-result", str(tree))
+    for name, text in files.items():
+        (tree / name).write_text(text, encoding="utf-8")
+    git(tree, "add", "-A")
+    git(tree, "commit", "-m", "feat(y): other\n\nWhy.")
+    other = SimpleNamespace(id="other", base=base, workspace=str(tree))
+    monkeypatch.setattr(job_land.Transaction, "other_landing_jobs", lambda tx: iter([other]))
+
+
+@pytest.mark.parametrize("with_install", [False, True])
+def test_post_merge_ci_without_a_hook_leaves_the_attempt_unlocked(make, monkeypatch, with_install):
+    lab = make(window=60) if with_install else make(window=60, install=None)
+    lab.accept()
+    markers = []
+    inspect_merged_ci = job_land.Boundary.inspect_merged_ci
+
+    def observe(api, *args, **kwargs):
+        markers.append(lab.land().get("unlocked"))
+        return inspect_merged_ci(api, *args, **kwargs)
+
+    monkeypatch.setattr(job_land.Boundary, "inspect_merged_ci", observe)
+    land_in_process(lab)
+    attempt = lab.get().attempt
+    assert set(markers) == ({None} if with_install else {attempt})
+
+
+def test_a_disjoint_landing_waits_on_ci_without_the_lock_and_takes_it_back(
+    make, monkeypatch, tmp_path
+):
+    lab = make(window=60, host=CONCURRENT_HOST)
+    lab.accept()
+    other_landing(lab, tmp_path, monkeypatch, {"other.txt": "o\n"})
+    seen = watch_ci(monkeypatch, lab)
+    land_in_process(lab)
+    attempt = lab.get().attempt
+    assert seen[0] == {"free": True, "marker": attempt, "head": lab.land()["H"]}
+    # The merge gate observes CI again, and the lock and the reservation are back by then.
+    assert all(call["free"] is False and call["marker"] == 0 for call in seen[1:])
+    assert lab.land()["S"] and lab.writes() == ["pr create", "pr merge"]
+
+
+def test_a_landing_that_shares_a_file_keeps_the_lock_during_ci(make, monkeypatch, tmp_path):
+    lab = make(window=60, host=CONCURRENT_HOST)
+    lab.accept()
+    other_landing(lab, tmp_path, monkeypatch, {"out.txt": "other\n"})
+    seen = watch_ci(monkeypatch, lab)
+    land_in_process(lab)
+    assert {call["free"] for call in seen} == {False}
+    assert {call["marker"] for call in seen} == {None}
+
+
+def test_the_lock_stays_held_during_ci_without_the_key(make, monkeypatch, tmp_path):
+    lab = make(window=60)
+    lab.accept()
+    other_landing(lab, tmp_path, monkeypatch, {"other.txt": "o\n"})
+    seen = watch_ci(monkeypatch, lab)
+    land_in_process(lab)
+    assert {call["free"] for call in seen} == {False}
+    assert {call["marker"] for call in seen} == {None}
+
+
+def test_a_main_that_moved_during_the_unlocked_wait_is_rebased_and_tested_again(
+    make, monkeypatch, tmp_path
+):
+    lab = make(window=60, host=CONCURRENT_HOST)
+    lab.accept()
+    lab.edit(follow_branch=True)
+    other_landing(lab, tmp_path, monkeypatch, {"other.txt": "o\n"})
+    moved = []
+    seen = watch_ci(monkeypatch, lab, first=lambda: moved.append(lab.advance_remote_file("m.txt")))
+    land_in_process(lab)
+    state = lab.land()
+    assert state["M"] == moved[0] and len(state["base_updates"]) == 1
+    heads = list(dict.fromkeys(call["head"] for call in seen))
+    assert len(heads) == 2 and heads[-1] == state["H"]
+    for name in ("m.txt", "out.txt"):
+        assert git(lab.bare, "show", f"{state['S']}:{name}")
+
+
+@pytest.mark.parametrize(
+    ("attributes", "expected"),
+    [
+        ("CHANGELOG.md merge=union\n", True),
+        ("/CHANGELOG.md merge=union text\n", True),
+        ("* text=auto\nCHANGELOG.md merge=union\nCHANGELOG.md -merge\n", False),
+        ("CHANGELOG.md merge=ours\n", False),
+        ("docs/CHANGELOG.md merge=union\n", False),
+        ("", False),
+    ],
+)
+def test_changelog_union_is_read_from_the_default_branch_attributes(attributes, expected):
+    stub = SimpleNamespace(
+        repo=SimpleNamespace(default_branch="main"), git=lambda *args: attributes
+    )
+    assert job_land.Transaction.changelog_union(stub) is expected
+
+
+@pytest.mark.parametrize(("union", "released"), [(True, True), (False, False)])
+def test_a_shared_changelog_counts_only_without_the_union_driver(
+    make, monkeypatch, tmp_path, union, released
+):
+    lab = make(window=60, host=CONCURRENT_HOST)
+    lab.accept({"CHANGELOG.md": "- mine\n"})
+    other_landing(lab, tmp_path, monkeypatch, {"CHANGELOG.md": "- theirs\n"})
+    monkeypatch.setattr(job_land.Transaction, "changelog_union", lambda tx: union)
+    seen = watch_ci(monkeypatch, lab)
+    land_in_process(lab)
+    assert (seen[0]["free"], seen[0]["marker"] is not None) == (released, released)
