@@ -2230,8 +2230,8 @@ def test_an_orphan_of_a_finished_install_keeps_other_roots_out_of_the_repository
     assert first.writes() == ["pr create", "pr merge"] and "H" not in second.land()
     os.kill(int((first.hook_dir / "orphan.pid").read_text(encoding="utf-8")), signal.SIGKILL)
     time.sleep(0.5)
-    if second.get().stage == "user_wait":
-        second.resume()
+    # The busy lock queued the job with a retry delay; the orphan is gone, so retry now.
+    second.jobs.save(replace(second.get(), retry_not_before=0.0), time.time())
     second.park("land_base_moved")
     assert first.writes() == ["pr create", "pr merge"]
 
