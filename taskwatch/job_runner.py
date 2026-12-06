@@ -869,6 +869,17 @@ def _fix_reason(job: JobState) -> str:
             f"Exit code: {failure.get('exit_code', '(not recorded)')}\n"
             f"Full output: {failure.get('log', '(not recorded)')}"
         )
+    conflict = land.get("base_conflict")
+    if conflict and conflict.get("at", 0) > fixed_at:
+        branch = land["repo"]["default_branch"]
+        paths = ", ".join(conflict.get("paths") or ()) or "(none named)"
+        parts.append(
+            f"The default branch ({branch}) moved to {conflict['M']} and the accepted result "
+            f"conflicts with it in: {paths}.\n"
+            f"Merge {conflict['M']} into this branch with one merge commit, resolve the "
+            "conflicts in it and finish. Do not rebase: the review reads only how that merge "
+            "commit resolved the conflicts. Its message follows the commit message rules."
+        )
     if land.get("restart_after_fix") and land["last_error"] == "land_base_moved":
         branch = land["repo"]["default_branch"]
         parts.append(
@@ -1804,10 +1815,22 @@ def _shape(ctx: Ctx, problems: list[str]) -> tuple[str, str, dict]:
     return fingerprint, basis, texts
 
 
+def _merged_conflict_base(ctx: Ctx) -> dict:
+    """After a conflict fix merged the moved main M, the range starts at M, so the check does
+    not judge the commits of M's own history. The land state stays: the landing continues."""
+    moved = (ctx.job.land_state.get("base_conflict") or {}).get("M")
+    if not moved:
+        return {}
+    done = job_workspace._git(ctx.workspace, ctx.env, "merge-base", "--is-ancestor", moved, "HEAD")
+    if done.returncode or moved == ctx.job.base:
+        return {}
+    return {"base": moved, "base_note": ""}
+
+
 def _restart_landing(ctx: Ctx) -> dict:
     """Use the repaired result's range for check and review, before landing initializes B."""
     if not ctx.job.land_state.get("restart_after_fix"):
-        return {}
+        return _merged_conflict_base(ctx)
     branch = ctx.job.land_state["repo"]["default_branch"]
     ref = f"refs/remotes/origin/{branch}"
     env = ctx.env
@@ -2095,6 +2118,7 @@ def _rereview_scope(ctx: Ctx, base: str) -> review_delta.Scope | None:
         approval_scope=job.approval_scope,
         prior=prior,
         roots=(str(ctx.workspace), job.target),
+        conflict_base=(job.land_state.get("base_conflict") or {}).get("M", ""),
     )
 
 

@@ -36,6 +36,7 @@ class Scope:
     first_lines: int | None  # the same for the diff of the first review
     ratio: float | None  # lines / first_lines; None when either is unknown or first is 0
     sweep: tuple[str, ...] = ()  # F7: ids of repeat findings to search for by cause
+    remerge: str = ""  # the merge commit that resolved a base conflict; the delta starts there
 
     def record(self) -> dict:
         """What the review record keeps of this round, so the thresholds can be tuned later."""
@@ -48,6 +49,7 @@ class Scope:
             "first_lines": self.first_lines,
             "ratio": self.ratio,
             "sweep": list(self.sweep),
+            **({"remerge": self.remerge} if self.remerge else {}),
         }
 
 
@@ -69,6 +71,56 @@ def _stat(repo: Path, env: Mapping[str, str], old: str, new: str) -> str:
     if len(lines) > STAT_LINES:
         lines = [*lines[: STAT_LINES - 1], f"... ({len(lines) - STAT_LINES + 1} more lines)"]
     return "\n".join(lines)
+
+
+def _conflict_merge(
+    repo: Path, env: Mapping[str, str], last: str, fingerprint: str, main: str
+) -> str:
+    """The first merge commit after the last review that has `main` as a parent, or ''."""
+    if not main or not last:
+        return ""
+    try:
+        out = _git_ok(
+            repo,
+            ["rev-list", "--merges", "--reverse", "--parents", f"{last}..{fingerprint}"],
+            env=env,
+        ).decode()
+    except FingerprintError:
+        return ""
+    for line in out.splitlines():
+        commit, *parents = line.split()
+        if main in parents:
+            return commit
+    return ""
+
+
+def _remerge_numstat(repo: Path, env: Mapping[str, str], merge: str) -> dict[str, int]:
+    """path -> changed lines of what the merge commit resolved, `git show --remerge-diff`."""
+    out = _git_ok(
+        repo,
+        ["show", "--remerge-diff", "--numstat", "--no-renames", "--format=", "-z", merge],
+        env=env,
+    )
+    rows: dict[str, int] = {}
+    for entry in out.decode("utf-8", "replace").split("\0"):
+        if entry.strip():
+            added, deleted, path = entry.lstrip("\n").split("\t", 2)
+            rows[path] = int(added) + int(deleted) if added.isdigit() and deleted.isdigit() else 0
+    return rows
+
+
+def _remerge_delta(
+    repo: Path, env: Mapping[str, str], merge: str, fingerprint: str
+) -> tuple[dict[str, int], str]:
+    """The conflict resolution of `merge` plus the commits after it: rows and a stat text."""
+    rows = _remerge_numstat(repo, env, merge)
+    for path, count in _numstat(repo, env, merge, fingerprint).items():
+        rows[path] = rows.get(path, 0) + count
+    stat = _git_ok(
+        repo, ["show", "--remerge-diff", "--stat=100", "--format=", merge], env=env
+    ).decode("utf-8", "replace")
+    later = _stat(repo, env, merge, fingerprint)
+    return rows, "\n".join(part for part in (stat.rstrip(), later) if part)
 
 
 def _named(path: str, scope_text: str, roots: Sequence[str] = ()) -> bool:
@@ -133,21 +185,28 @@ def decide(
     approval_scope: str,
     prior: Sequence[Mapping],
     roots: Sequence[str] = (),
+    conflict_base: str = "",
 ) -> Scope:
     """The scope of the round that follows the reviews in `prior` (at least one).
 
-    See the conditions and their effects in docs/checks.md, "Re-review scope".
+    See the conditions and their effects in docs/checks.md, "Re-review scope". When the fix is
+    a merge of `conflict_base` (the moved default branch a landing conflicted with), the delta
+    is that merge's resolution plus the later commits, and the moved base is not F3.
     """
     first, last = prior[0], prior[-1]
     sweep = _repeated(last)
     full: list[str] = []
-    if last.get("base") != base:
+    remerge = _conflict_merge(repo, env, last.get("fingerprint", ""), fingerprint, conflict_base)
+    if not remerge and last.get("base") != base:
         full.append(
             f"F3: the base commit differs from the last review's ({last.get('base') or '-'})"
         )
     try:
-        delta = _numstat(repo, env, last["fingerprint"], fingerprint)
-        stat = _stat(repo, env, last["fingerprint"], fingerprint)
+        if remerge:
+            delta, stat = _remerge_delta(repo, env, remerge, fingerprint)
+        else:
+            delta = _numstat(repo, env, last["fingerprint"], fingerprint)
+            stat = _stat(repo, env, last["fingerprint"], fingerprint)
     except (FingerprintError, ValueError, KeyError) as exc:
         reason = f"the latest delta cannot be read, so the round reads everything: {exc}"
         return Scope("full", (*full, reason), (), (), "", None, None, None, sweep=sweep)
@@ -198,6 +257,7 @@ def decide(
         first_lines,
         ratio,
         sweep=sweep,
+        remerge=remerge,
     )
 
 
@@ -254,6 +314,13 @@ def message_lines(scope: Scope, round_number: int, checks: Sequence[Mapping]) ->
             f"Delta since the last review: {scope.lines} lines in {len(scope.files)} files{ratio}.",
             f"Files the delta touches: {', '.join(scope.files) or 'none'}",
         ]
+    if scope.remerge:
+        delta.append(
+            f"The fix merged the moved default branch in {scope.remerge}. The delta is how that "
+            f"merge resolved the conflicts (`git show --remerge-diff {scope.remerge}`) plus the "
+            f"commits after it (`git diff {scope.remerge} <current fingerprint>`). The rest of "
+            "the merge is the default branch's own work and is not part of this review."
+        )
     if scope.new_files:
         delta.append(
             "No earlier round saw these files. Read each in full, as in a first review: "

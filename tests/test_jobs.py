@@ -479,6 +479,27 @@ def test_land_base_update_must_be_a_boolean(tmp_path, value):
         load_job_config(root)
 
 
+def test_land_conflict_fix_is_keyed_by_repository_and_off_when_omitted(tmp_path):
+    root = tmp_path / "off"
+    host_config(root)
+    assert load_job_config(root).land_conflict_fix is None
+    root = tmp_path / "on"
+    host_config(root, land_conflict_fix={"github.com/sample/project": True})
+    assert load_job_config(root).land_conflict_fix == {"github.com/sample/project": True}
+    root = tmp_path / "bad"
+    host_config(root, land_conflict_fix={"github.com/sample": True})
+    with pytest.raises(ValueError, match="land_conflict_fix"):
+        load_job_config(root)
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None])
+def test_land_conflict_fix_must_be_a_boolean(tmp_path, value):
+    root = tmp_path / "root"
+    host_config(root, land_conflict_fix={"github.com/sample/project": value})
+    with pytest.raises(ValueError, match="land_conflict_fix"):
+        load_job_config(root)
+
+
 def test_four_and_five_reviews_are_allowed_for_the_host_and_a_job(tmp_path):
     root = tmp_path / "root"
     jobs = Jobs(root)
