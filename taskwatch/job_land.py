@@ -527,6 +527,96 @@ class Transaction:
         fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
         self.save(draft_unlocked=self.ctx.job.attempt)
 
+    def release_lock(self):
+        """Drop the repository lock and tell the scan this attempt no longer holds it."""
+        fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+        self.save(unlocked=self.ctx.job.attempt)
+
+    def retake_lock(self):
+        """Wait for the repository lock again after an unlocked CI wait.
+
+        The marker clears first, so the scan counts this attempt as a landing job again and
+        launches no job that would find the lock busy while this one waits for it.
+        """
+        self.save(unlocked=0)
+        while True:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                self.wait(5)
+
+    def unlock_for_ci(self):
+        """Release the lock for the L5 CI wait of the reviewed landing; True when released.
+
+        Only a host that opted in for the repository does, and only when CI is not already
+        green and no other landing job of the repository changes a path this job changes. L6
+        refetches main under the lock again, so a merge never lands on an untested main.
+        """
+        if not (self.ctx.config.land_concurrent_ci or {}).get(self.repo.identity.lower()):
+            return False
+        if self.state.get("ci_green") or self.state.get("merge_intent"):
+            return False
+        try:
+            mine = self.changed_paths(self.state["B"], self.state["R"])
+            union = self.changelog_union()
+            if union:
+                mine.discard("CHANGELOG.md")
+            for other in self.other_landing_jobs():
+                theirs = self.changed_paths(other.base, "HEAD", cwd=other.workspace)
+                if union:
+                    theirs.discard("CHANGELOG.md")
+                if mine & theirs:
+                    return False
+        except (
+            job_workspace.WorkspaceError,
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ):
+            # A job whose files cannot be read counts as overlapping.
+            return False
+        self.release_lock()
+        return True
+
+    def changed_paths(self, base, head, cwd=None):
+        argv = ["git", "diff", "--name-only", "-z", "--no-renames", base, head]
+        return {path for path in self.command(argv, cwd=cwd).split("\0") if path}
+
+    def other_landing_jobs(self):
+        """Live jobs of this repository that have reached landing and not merged."""
+        mine = self.ctx.job.id
+        for other in self.ctx.jobs.load().values():
+            if (
+                other.id == mine
+                or not other.land
+                or other.land_state.get("S")
+                or other.stage in {"deliver_pending", "done", "cancelled"}
+                or "land" not in (other.stage, other.resume_stage)
+            ):
+                continue
+            key = other.land_state.get("repository_key") or job_workspace.repository_key(
+                other.target, self.ctx.env
+            )
+            if key == self.state["repository_key"]:
+                yield other
+
+    def changelog_union(self):
+        """True when the default branch merges CHANGELOG.md with the union driver."""
+        try:
+            text = self.git(
+                "show", f"refs/remotes/origin/{self.repo.default_branch}:.gitattributes"
+            )
+        except subprocess.CalledProcessError:
+            return False
+        union = False
+        for line in text.splitlines():
+            fields = line.split()
+            if fields and fields[0] in {"CHANGELOG.md", "/CHANGELOG.md"}:
+                merge = [item for item in fields[1:] if item.lstrip("-!").startswith("merge")]
+                union = merge == ["merge=union"] if merge else union
+        return union
+
     def draft(self):
         """Push the branch, open a draft PR, wait for its CI, then hand it to the review.
 
@@ -2173,11 +2263,14 @@ class Transaction:
                 self.ready()
             if not self.state.get("S"):
                 if not self.state.get("merge_intent"):
+                    unlocked = self.unlock_for_ci()
                     try:
                         self.ci(cycle=self.state.get("identity", ""))
                     except LandStop as exc:
                         if not exc.fixable or not self.return_for_ci_fix("reviewed", str(exc)):
                             raise
+                    if unlocked:
+                        self.retake_lock()
                     self.bot()
                 try:
                     updated = self.merge()
@@ -2189,9 +2282,10 @@ class Transaction:
                     continue
             break
         self.verify_tree()
-        # Only jobs that can install need to exclude other landings during push CI.
+        # Only jobs that can install need to exclude other landings during push CI. The scan
+        # stops counting an unlocked attempt, so another landing may start meanwhile.
         if self.state["install"]["status"] == "disabled":
-            fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            self.release_lock()
         self.post_merge_ci()
         self.install()
         from .job_runner import _apply
