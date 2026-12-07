@@ -38,27 +38,47 @@ ORIGIN = "https://github.com/sample/project.git"
 FAKE_GH = r"""
 import json
 import os
-import subprocess
 import sys
-import time
-from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
+# Every call starts a new interpreter, so only json is imported up front.
 REPO = "sample/project"
-state_file = Path(os.environ["FORGE_STATE"])
-state = json.loads(state_file.read_text(encoding="utf-8"))
+state_file = os.environ["FORGE_STATE"]
+with open(state_file, encoding="utf-8") as handle:
+    state = json.load(handle)
 args = sys.argv[1:]
-with Path(os.environ["FORGE_LOG"]).open("a", encoding="utf-8") as handle:
+with open(os.environ["FORGE_LOG"], "a", encoding="utf-8") as handle:
     handle.write(json.dumps(args) + "\n")
-slow_file = Path(__file__).with_name("slow-gh")
-if slow_file.exists():
-    slow = json.loads(slow_file.read_text(encoding="utf-8"))
+slow_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow-gh")
+if os.path.exists(slow_file):
+    import time
+
+    with open(slow_file, encoding="utf-8") as handle:
+        slow = json.load(handle)
     if args[: len(slow["argv"])] == slow["argv"]:
         time.sleep(slow["seconds"])
 
 
 def save():
-    state_file.write_text(json.dumps(state), encoding="utf-8")
+    with open(state_file, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+
+
+def body_file():
+    with open(option("--body-file"), "rb") as handle:
+        return handle.read().decode("utf-8")
+
+
+def split_endpoint(endpoint):
+    path, _, raw = endpoint.partition("?")
+    query = {}
+    for pair in filter(None, raw.split("&")):
+        key, _, value = pair.partition("=")
+        if "%" in value:
+            from urllib.parse import unquote
+
+            value = unquote(value)
+        query.setdefault(key, []).append(value)
+    return path, query
 
 
 def fail():
@@ -96,6 +116,8 @@ def pages(value):
 def git(*argv, data=None):
     command = [state["real_git"], "--git-dir", state["bare"], "-c", "user.name=Forge",
                "-c", "user.email=forge@example.invalid", *argv]
+    import subprocess
+
     done = subprocess.run(command, input=data, capture_output=True, text=True)
     if done.returncode:
         fail()
@@ -105,6 +127,8 @@ def git(*argv, data=None):
 def ref(name):
     command = [state["real_git"], "--git-dir", state["bare"], "rev-parse", "--verify", "--quiet",
                name]
+    import subprocess
+
     done = subprocess.run(command, capture_output=True, text=True)
     return done.stdout.strip() if done.returncode == 0 else ""
 
@@ -192,8 +216,8 @@ def api():
         ref_data = {"name": "main", "branchProtectionRule": None}
         emit({"data": {"repository": {"nameWithOwner": REPO, "ref": ref_data}}})
         return
-    parsed = urlsplit(endpoint)
-    query, path, base = parse_qs(parsed.query), parsed.path, "repos/sample/project"
+    path, query = split_endpoint(endpoint)
+    base = "repos/sample/project"
     if path == base:
         emit(
             {
@@ -233,7 +257,7 @@ def api():
 def create():
     if option("--base") != "main":
         fail()
-    body = Path(option("--body-file")).read_bytes().decode("utf-8")
+    body = body_file()
     draft = "--draft" in args
     state.setdefault("created", []).append(
         {"head": option("--head"), "title": option("--title"), "draft": draft}
@@ -272,7 +296,7 @@ def merge():
         fail()
     if banned & set(args):
         fail()
-    body = Path(option("--body-file")).read_bytes().decode("utf-8")
+    body = body_file()
     call = {"number": int(args[2]), "subject": option("--subject"), "body": body}
     state.setdefault("merge_calls", []).append(call)
     state.setdefault("merge_methods", []).append(methods.pop()[2:])
@@ -334,7 +358,7 @@ elif args[:2] == ["pr", "ready"]:
 elif args[:2] == ["pr", "edit"]:
     pr = state["pulls"][args[2]]
     pr["title"] = option("--title")
-    pr["body"] = Path(option("--body-file")).read_bytes().decode("utf-8")
+    pr["body"] = body_file()
     save()
 elif args[:2] == ["run", "rerun"]:
     rerun()
@@ -376,6 +400,36 @@ if when in (f"before:{command}", f"after:{command}"):
     os._exit(code)
 os.execv(real, [real, *prefix, *args])
 """
+GH_SH = """#!/bin/sh
+exec {python} -S "${{0%/*}}/gh.py" "$@"
+"""
+# The fast path of the git shim: the same url rewrite as SHIM, without starting Python. A call
+# that must sleep or kill its caller goes to SHIM, which owns both.
+GIT_SH = """#!/bin/sh
+here=${{0%/*}}
+if [ -e "$here/slow-git" ] || [ -e "$here/kill-once" ]; then
+  exec {python} -S "$here/git.py" "$@"
+fi
+command=
+skip=0
+for arg in "$@"; do
+  if [ "$skip" = 1 ]; then
+    skip=0
+    continue
+  fi
+  case $arg in
+    -C|-c|--git-dir|--work-tree|--namespace) skip=1 ;;
+    -*) ;;
+    *) command=$arg; break ;;
+  esac
+done
+case $command in
+  fetch|push|ls-remote)
+    exec "$REAL_GIT" -c "url.$REMOTE_BARE.insteadOf=$FORGE_ORIGIN" \\
+      -c "url.$REMOTE_BARE.insteadOf=review-publish:sample/project.git" "$@" ;;
+esac
+exec "$REAL_GIT" "$@"
+"""
 HOOK = r"""
 import json
 import os
@@ -413,8 +467,11 @@ if mode == "mutate":
     path.write_text(path.read_text(encoding="utf-8") + "changed after install\n", encoding="utf-8")
 """
 RUN_STEP = (
-    "import sys; from taskwatch import job_scan; job_scan.Systemd.wake = lambda self: None; "
-    "from taskwatch.job_cli import main; raise SystemExit(main(sys.argv[1:]))"
+    "import os, sys; from taskwatch import job_scan; job_scan.Systemd.wake = lambda self: None; "
+    "from taskwatch.job_cli import main\n"
+    "if os.environ.get('TW_WARP_CLOCK'):\n"
+    "    from tests.warp_clock import install; install()\n"
+    "raise SystemExit(main(sys.argv[1:]))"
 )
 WRITES = (["pr", "create"], ["pr", "merge"], ["pr", "ready"], ["pr", "edit"], ["run", "rerun"])
 STOPPED = {"user_wait", "done", "cancelled", "approval_wait"}
@@ -553,9 +610,12 @@ class Lab(Env):
         sender_modes: tuple[str, ...] | None = None,
         hook_modes: tuple[str, ...] | None = None,
         host: dict | None = None,
+        warp: bool = False,
         **extra,
     ) -> None:
         tmp_path.mkdir(exist_ok=True)
+        if warp:
+            monkeypatch.setenv("TW_WARP_CLOCK", "1")
         self.base = tmp_path
         self.root = tmp_path / "root"
         self.window = window
@@ -601,8 +661,13 @@ class Lab(Env):
         real = shutil.which("git")
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
-        for name, text in (("gh", FAKE_GH), ("git", SHIM)):
-            (self.bin / name).write_text(f"#!{sys.executable}\n{text}", encoding="utf-8")
+        # Python starts in about 50 ms and the landing makes hundreds of git and gh calls per
+        # test, so the entry points are shell scripts; Python runs only where it must.
+        for name, text in (("gh.py", FAKE_GH), ("git.py", SHIM)):
+            (self.bin / name).write_text(text, encoding="utf-8")
+        (self.bin / "gh").write_text(GH_SH.format(python=sys.executable), encoding="utf-8")
+        (self.bin / "git").write_text(GIT_SH.format(python=sys.executable), encoding="utf-8")
+        for name in ("gh", "git"):
             (self.bin / name).chmod(0o700)
         self.bare = tmp_path / "remote.git"
         self.forge_file = tmp_path / "forge.json"
@@ -611,6 +676,7 @@ class Lab(Env):
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "REAL_GIT": real,
             "REMOTE_BARE": str(self.bare),
+            "FORGE_ORIGIN": ORIGIN,
             "FORGE_STATE": str(self.forge_file),
             "FORGE_LOG": str(self.forge_log),
             "GIT_CONFIG_GLOBAL": os.devnull,
@@ -1772,7 +1838,7 @@ FIXED = {"run_attempt": 2, "conclusion": "success"}
 
 
 def test_rerun_round_is_frozen_and_a_lost_acknowledgement_spends_its_budget(make):
-    lab = make(window=60)
+    lab = make(window=60, warp=True)
     lab.accept()
     lab.edit(ci=FAILED_PAIR, rerun_to={"51": FIXED, "52": FIXED}, rerun_lost_ack=1)
     lab.park("land_interrupted")
@@ -1784,7 +1850,7 @@ def test_rerun_round_is_frozen_and_a_lost_acknowledgement_spends_its_budget(make
 
 
 def test_a_frozen_run_that_fails_again_parks_and_keeps_its_spent_budget(make):
-    lab = make(window=60, ci_fix_max=0)
+    lab = make(window=60, ci_fix_max=0, warp=True)
     lab.accept()
     again = {"run_attempt": 2, "conclusion": "failure"}
     lab.edit(ci=[ci([run_row(51, conclusion="failure")])], rerun_to={"51": again})
@@ -3735,7 +3801,7 @@ def test_a_title_that_fits_with_the_pr_suffix_lands(make):
 
 
 def test_ci_before_review_fixes_the_draft_and_merges_the_same_pr(make):
-    lab = make(window=90, host=FLOW_HOST, ci_fix_max=1)
+    lab = make(window=90, host=FLOW_HOST, ci_fix_max=1, warp=True)
     lab.prepare()
     job = lab.get()
     assert job.stage == "land" and job.reviews == ()
@@ -3798,7 +3864,7 @@ def test_a_crash_during_the_unlocked_draft_ci_wait_reuses_the_push_and_pr(make):
 
 @pytest.mark.parametrize(("draft", "main_moved"), [(True, False), (True, True), (False, True)])
 def test_ci_fix_checks_the_overlap_against_current_main(make, draft, main_moved):
-    lab = make(window=90, host=FLOW_HOST if draft else None, ci_fix_max=1)
+    lab = make(window=90, host=FLOW_HOST if draft else None, ci_fix_max=1, warp=True)
     seed_shared_file(lab)
     build = lab.prepare if draft else lab.accept
     build({"shared.txt": "A\nb\nc\n"})
@@ -3833,7 +3899,7 @@ def test_ci_fix_checks_the_overlap_against_current_main(make, draft, main_moved)
 
 @pytest.mark.parametrize("draft", [True, False])
 def test_published_ci_fix_can_resume_after_the_first_base_update_check_fails(make, draft):
-    lab = make(window=90, host=FLOW_HOST if draft else None, ci_fix_max=2)
+    lab = make(window=90, host=FLOW_HOST if draft else None, ci_fix_max=2, warp=True)
     seed_shared_file(lab)
     script = (
         "from pathlib import Path\n"
@@ -4122,7 +4188,7 @@ def test_an_interrupted_ci_fix_return_writes_nothing(make):
 
 
 def test_the_ci_fix_budget_exhausts_to_a_stop_without_a_review(make):
-    lab = make(window=90, host=FLOW_HOST, ci_fix_max=0)
+    lab = make(window=90, host=FLOW_HOST, ci_fix_max=0, warp=True)
     lab.prepare()
     lab.edit(follow_branch=1, ci=[*CI_FAILED, *CI_FAILED_AGAIN])
     job = lab.park("land_ci_failed")

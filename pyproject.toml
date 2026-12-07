@@ -41,7 +41,11 @@ Changelog = "https://github.com/haesol-shin/agent-taskwatch/blob/main/CHANGELOG.
 Issues = "https://github.com/haesol-shin/agent-taskwatch/issues"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.6",
+]
 
 [tool.uv]
 package = true
