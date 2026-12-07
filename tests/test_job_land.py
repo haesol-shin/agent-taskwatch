@@ -59,8 +59,11 @@ if os.path.exists(slow_file):
 
 
 def save():
-    with open(state_file, "w", encoding="utf-8") as handle:
+    # Another process reads the file between writes, so replace it whole, never truncate it.
+    temporary = f"{state_file}.{os.getpid()}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
+    os.replace(temporary, state_file)
 
 
 def body_file():
@@ -744,7 +747,9 @@ class Lab(Env):
         return json.loads(self.forge_file.read_text(encoding="utf-8"))
 
     def edit(self, **changes) -> None:
-        self.forge_file.write_text(json.dumps({**self.forge(), **changes}), encoding="utf-8")
+        temporary = self.forge_file.with_name(self.forge_file.name + ".tmp")
+        temporary.write_text(json.dumps({**self.forge(), **changes}), encoding="utf-8")
+        os.replace(temporary, self.forge_file)
 
     def forge_calls(self) -> list[list[str]]:
         if not self.forge_log.exists():
@@ -1546,6 +1551,19 @@ def test_repeated_main_movement_is_bounded(make):
     assert lab.writes() == ["pr create"] and lab.hook_calls() == []
     lab.resume()
     assert lab.get().resume_stage == "land"
+
+
+def test_resume_after_the_base_move_limit_lands_with_a_fresh_budget(make):
+    lab = make(window=30)
+    lab.accept()
+    lab.edit(advance_main_always=True, follow_branch=True)
+    job = lab.park("land_base_moved")
+    assert "more than 3" in job.error and len(job.land_state["base_updates"]) == 3
+    lab.edit(advance_main_always=False)
+
+    lab.resume()
+    assert lab.finish().stage == "done"
+    assert len(lab.land()["base_updates"]) > 3
 
 
 def test_foreign_remote_head_is_never_overwritten(make):

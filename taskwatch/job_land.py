@@ -1202,6 +1202,19 @@ class Transaction:
             )
         return tree
 
+    def base_moves(self, updates):
+        """The base moves of this landing start: since the last owner resume or accepted base.
+
+        An earlier start's moves stay in `base_updates` as ownership evidence for the branch
+        heads, but they do not count against `MAX_BASE_UPDATES`.
+        """
+        start = {"entry": resume_entry(self.current()), "B": self.state["B"]}
+        saved = self.state.get("update_start")
+        if saved is None or saved["start"] != start:
+            # A record without a start counts every update it holds, as before.
+            self.save(update_start={"start": start, "from": len(updates) if saved else 0})
+        return len(updates) - self.state["update_start"]["from"]
+
     def link_dependencies(self, path):
         """Give the detached tree the job worktree's ignored paths.
 
@@ -1347,7 +1360,7 @@ class Transaction:
             return False
         updates = list(self.state.get("base_updates", ()))
         advancing = not updates or main != self.state.get("M")
-        if advancing and len(updates) >= MAX_BASE_UPDATES:
+        if advancing and self.base_moves(updates) >= MAX_BASE_UPDATES:
             raise LandStop(
                 "land_base_moved",
                 f"default branch moved more than {MAX_BASE_UPDATES} times during landing",
