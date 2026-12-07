@@ -1055,22 +1055,26 @@ class GitHub:
         if identity.lower() != f"{repo.owner}/{repo.name}".lower():
             raise Mismatch("workflow repository differs")
 
-    def failed_jobs(self, repo: Repository, run_id: int, head_sha: str) -> list[dict]:
-        """The failed jobs of one Actions run on `head_sha`: id, name, URL and failed step."""
+    def _failed_job_rows(self, repo: Repository, run_id: int, head_sha: str) -> list[dict]:
+        """The latest-attempt jobs of one run on `head_sha` that concluded `failure`."""
         run_id = _int(run_id)
         rows = self._rows(
             repo,
             f"{self._path(repo)}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
             "jobs",
         )
+        return [
+            row
+            for row in rows
+            if _int(row.get("run_id")) == run_id
+            and _sha(row.get("head_sha")) == head_sha
+            and row.get("conclusion") == "failure"
+        ]
+
+    def failed_jobs(self, repo: Repository, run_id: int, head_sha: str) -> list[dict]:
+        """The failed jobs of one Actions run on `head_sha`: id, name, URL and failed step."""
         failed = []
-        for row in rows:
-            if (
-                _int(row.get("run_id")) != run_id
-                or _sha(row.get("head_sha")) != head_sha
-                or row.get("conclusion") != "failure"
-            ):
-                continue
+        for row in self._failed_job_rows(repo, run_id, head_sha):
             steps = [_object(step) for step in _list(row.get("steps"))]
             bad = (s for s in steps if s.get("conclusion") == "failure")
             step = _text(next(bad, {}).get("name"))
@@ -1090,19 +1094,7 @@ class GitHub:
         A failed job without a failed step, or one that failed only in GitHub's own `Set up job`
         or `Complete job` step, never ran the workflow's code to a verdict, so a rerun can help.
         """
-        run_id = _int(run_id)
-        rows = self._rows(
-            repo,
-            f"{self._path(repo)}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
-            "jobs",
-        )
-        for row in rows:
-            if (
-                _int(row.get("run_id")) != run_id
-                or _sha(row.get("head_sha")) != head_sha
-                or row.get("conclusion") != "failure"
-            ):
-                continue
+        for row in self._failed_job_rows(repo, run_id, head_sha):
             steps = [_object(step) for step in _list(row.get("steps"))]
             if any(
                 s.get("conclusion") == "failure" and s.get("name") not in RUNNER_STEPS

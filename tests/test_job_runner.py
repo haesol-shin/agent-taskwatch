@@ -2053,3 +2053,11 @@ def test_a_long_amended_spec_diff_is_cut_to_a_bounded_note(env):
     note = "\n".join(job_runner._amend_lines(amended))
     assert "+line 10" in note and "+line 150" not in note
     assert "[diff cut: read the current file]" in note and len(note) < 4500
+
+
+def test_the_approval_text_names_the_end_commands_own_writes(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch, review="source")
+    ctx = job_runner.Ctx(env.jobs, env.config, env.get(), env.folder(), tmp_path / "ws")
+    text = job_runner._approval_text(ctx)
+    assert "`logs/precheck.log` and `logs/precheck.json`" in text
+    assert "wait for a check slot" in text

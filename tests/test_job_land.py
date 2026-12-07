@@ -379,7 +379,8 @@ import sys
 import time
 from pathlib import Path
 
-real, bare = os.environ["REAL_GIT"], os.environ["REMOTE_BARE"]
+fast = str(Path(__file__).with_name("git"))
+os.environ["SHIM_DONE"] = "1"
 args = sys.argv[1:]
 index = 0
 while index < len(args) and args[index].startswith("-"):
@@ -390,10 +391,6 @@ if slow_file.exists():
     slow = json.loads(slow_file.read_text(encoding="utf-8"))
     if args[: len(slow["argv"])] == slow["argv"]:
         time.sleep(slow["seconds"])
-prefix = []
-if command in {"fetch", "push", "ls-remote"}:
-    prefix = ["-c", f"url.{bare}.insteadOf=https://github.com/sample/project.git"]
-    prefix += ["-c", f"url.{bare}.insteadOf=review-publish:sample/project.git"]
 trap = Path(__file__).with_name("kill-once")
 when = trap.read_text(encoding="utf-8").strip() if trap.exists() else ""
 if when in (f"before:{command}", f"after:{command}"):
@@ -401,19 +398,19 @@ if when in (f"before:{command}", f"after:{command}"):
     if when.startswith("before:"):
         os.kill(os.getppid(), 9)
         os._exit(1)
-    code = subprocess.run([real, *prefix, *args]).returncode
+    code = subprocess.run([fast, *args]).returncode
     os.kill(os.getppid(), 9)
     os._exit(code)
-os.execv(real, [real, *prefix, *args])
+os.execv(fast, [fast, *args])
 """
 GH_SH = """#!/bin/sh
 exec {python} -S "${{0%/*}}/gh.py" "$@"
 """
-# The fast path of the git shim: the same url rewrite as SHIM, without starting Python. A call
-# that must sleep or kill its caller goes to SHIM, which owns both.
+# The git shim and the only place of the url rewrite. A call that must sleep or kill its caller
+# goes to SHIM first, which owns both and then runs this script again with SHIM_DONE set.
 GIT_SH = """#!/bin/sh
 here=${{0%/*}}
-if [ -e "$here/slow-git" ] || [ -e "$here/kill-once" ]; then
+if [ -z "$SHIM_DONE" ] && {{ [ -e "$here/slow-git" ] || [ -e "$here/kill-once" ]; }}; then
   exec {python} -S "$here/git.py" "$@"
 fi
 command=
@@ -2841,7 +2838,6 @@ def bot_lab(make, monkeypatch, *, exhausted=True):
     monkeypatch.setattr(
         sys.modules[__name__], "FAKE_GH", FAKE_GH.replace("github.com", "forge.invalid")
     )
-    monkeypatch.setattr(sys.modules[__name__], "SHIM", SHIM.replace("github.com", "forge.invalid"))
     lab = make(window=60, install=None)
     lab.configure(review_bots={"forge.invalid/sample/project": [APP]})
     lab.accept()
@@ -3331,7 +3327,6 @@ def test_a_bot_selection_change_reaches_a_job_already_landing(make, monkeypatch)
     monkeypatch.setattr(
         sys.modules[__name__], "FAKE_GH", FAKE_GH.replace("github.com", "forge.invalid")
     )
-    monkeypatch.setattr(sys.modules[__name__], "SHIM", SHIM.replace("github.com", "forge.invalid"))
     lab = make(window=60, install=None)
     lab.accept()
     check = check_row(name="review", conclusion="action_required")
@@ -3386,7 +3381,6 @@ def test_main_moving_during_the_merge_gate_blocks_the_squash(make, monkeypatch):
     monkeypatch.setattr(
         sys.modules[__name__], "FAKE_GH", FAKE_GH.replace("github.com", "forge.invalid")
     )
-    monkeypatch.setattr(sys.modules[__name__], "SHIM", SHIM.replace("github.com", "forge.invalid"))
     lab = make(window=60, install=None)
     lab.configure(review_bot_wait=1)
     lab.accept()

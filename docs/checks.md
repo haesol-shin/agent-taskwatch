@@ -105,6 +105,16 @@ With `land_conflict_fix`, a round whose fix contains a merge commit of the confl
 
 An unreadable delta or unreadable earlier review history also requires a full review. If only the history is unreadable, the message keeps the latest delta and identifies the history gap instead of guessing which files were first seen. Review-only jobs and design and source reviews have no commits to diff; their scope is not computed. The review record keeps the round data: `base`, `minutes` (how long the review step took), `new_findings` (findings whose rule and location no earlier round reported), `delta_ratio`, and for round 2 and later `rereview` with the mode, the conditions that held, the delta files and lines and the first review's lines. The optional `rereview.sweep` list holds the ids of the repeated findings from the last review; older records omit it. `base` is the parent of the oldest commit of the job's branch that no other branch or remote ref holds; it is the commit the job recorded when its work folder was made until the branch is rebased.
 
+## Short review
+
+A host that sets [`short_review`](configuration.md#job-config) to `true` for a repository gives round 1 of a code job a short review when every path of the diff from the base to the result is one of these, decided by code and without a model:
+
+- a lock file: `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `uv.lock`, `poetry.lock`, `Pipfile.lock`, `Cargo.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`;
+- a modified manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Gemfile`, `composer.json`, `requirements*.txt`) whose removed and added lines are the same once every version number is blanked;
+- a modified Markdown file (`.md`) with at most 3 words changed per line.
+
+Any other path, such as a `.py`, `.ts`, `.js`, shell or other script, a new or deleted Markdown or manifest file, a path of the security list in the table above, or a diff that cannot be read, makes the round a full review. The 3 words are a starting guess, like the thresholds above. The short round message gives the base and the result fingerprints, the files with their class, and a checklist: the change matches the intent and the spec, and no file that changes behavior is touched. A PASS ends the review as usual. A FAIL goes through the normal fix and review path, and the round after a short review is a full review of the whole result, because no earlier round read it. The review record keeps `short_review`, the list of `path: class` the rule found; it is absent from other rounds.
+
 ## Scheduler checks
 
 The scanner starts ready jobs with free slots, preserves slots between steps, and holds a target until the old service is confirmed stopped. It records and recovers dead runs, stalls (suspected, then stopped once the suspicion is 300 seconds old), and reboot interruptions. A scan runs two seconds after a step ends, besides the timer.

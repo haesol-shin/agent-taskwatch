@@ -6,6 +6,7 @@ starting thresholds are in docs/checks.md, "Re-review scope". Everything here is
 git diff and arithmetic on the review records. Nothing calls a model.
 """
 
+import difflib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -23,6 +24,17 @@ SECURITY = re.compile(
     r"|[^/]*\.(pem|key))(/|$)",
     re.IGNORECASE,
 )
+# Round 1: a diff of only these classes cannot alter behavior (docs/checks.md, "Short review").
+MAX_WORDS_PER_LINE = 3
+LOCK_FILES = frozenset(
+    "package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock uv.lock "
+    "poetry.lock Pipfile.lock Cargo.lock Gemfile.lock composer.lock go.sum".split()
+)
+MANIFEST = re.compile(
+    r"(package\.json|pyproject\.toml|Cargo\.toml|go\.mod|Gemfile|composer\.json"
+    r"|requirements[^/]*\.txt)$"
+)
+VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+.\w]*\w)?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +165,115 @@ def _repeated(last: Mapping) -> tuple[str, ...]:
             if finding.get("repeat_of")
         )
     )
+
+
+def _changed_lines(repo: Path, env: Mapping[str, str], old: str, new: str, path: str):
+    """The hunks of one modified file as (removed lines, added lines) pairs."""
+    out = _git_ok(
+        repo, ["diff", "-U0", "--no-renames", "--no-color", old, new, "--", path], env=env
+    )
+    hunks: list[tuple[list[str], list[str]]] = []
+    for line in out.decode("utf-8", "replace").splitlines():
+        if line.startswith("@@"):
+            hunks.append(([], []))
+        elif hunks and line[:1] == "-":
+            hunks[-1][0].append(line[1:])
+        elif hunks and line[:1] == "+":
+            hunks[-1][1].append(line[1:])
+    return hunks
+
+
+def _version_only(hunks: Sequence[tuple[list[str], list[str]]]) -> bool:
+    """Every hunk removes and adds lines that are equal once version numbers are blanked."""
+    return bool(hunks) and all(
+        old and [VERSION.sub("V", x) for x in old] == [VERSION.sub("V", x) for x in new]
+        for old, new in hunks
+    )
+
+
+def _words_changed(old: str, new: str) -> int:
+    a, b = old.split(), new.split()
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return sum(
+        max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"
+    )
+
+
+def _small_wording(hunks: Sequence[tuple[list[str], list[str]]]) -> bool:
+    """Every line of every hunk changes at most MAX_WORDS_PER_LINE words; a whole line added
+    or removed counts all its words."""
+    if not hunks:
+        return False
+    for old, new in hunks:
+        for i in range(max(len(old), len(new))):
+            before = old[i] if i < len(old) else ""
+            after = new[i] if i < len(new) else ""
+            if _words_changed(before, after) > MAX_WORDS_PER_LINE:
+                return False
+    return True
+
+
+def short_review(
+    repo: Path, env: Mapping[str, str], base: str, fingerprint: str
+) -> tuple[str, ...]:
+    """The `path: class` lines when the diff from `base` to `fingerprint` cannot alter behavior,
+    else empty (a full review). Plain code, no model: any path that is not a lock file, a
+    version-only manifest change or a small Markdown wording change decides for a full review."""
+    try:
+        raw = _git_ok(
+            repo, ["diff", "--name-status", "--no-renames", "-z", base, fingerprint, "--"], env=env
+        )
+        fields = raw.decode("utf-8", "replace").split("\0")[:-1]
+        changes = list(zip(fields[0::2], fields[1::2], strict=True))
+        classes = []
+        for status, path in changes:
+            name = path.rsplit("/", 1)[-1]
+            if SECURITY.search(path):
+                return ()
+            if name in LOCK_FILES:
+                classes.append(f"{path}: lock file")
+                continue
+            if status != "M":
+                return ()
+            if MANIFEST.fullmatch(name):
+                if not _version_only(_changed_lines(repo, env, base, fingerprint, path)):
+                    return ()
+                classes.append(f"{path}: manifest, version strings only")
+            elif name.lower().endswith(".md"):
+                if not _small_wording(_changed_lines(repo, env, base, fingerprint, path)):
+                    return ()
+                classes.append(f"{path}: Markdown, at most {MAX_WORDS_PER_LINE} words per line")
+            else:
+                return ()
+    except (FingerprintError, ValueError):
+        return ()
+    return tuple(classes)
+
+
+def short_lines(
+    base: str, fingerprint: str, classes: Sequence[str], public_text: bool = False
+) -> list[str]:
+    """The part of a round 1 message that makes it a short review."""
+    return [
+        "",
+        "This is a short review. taskwatch found that every changed path is a lock file, a "
+        "manifest change of version strings only, or a Markdown wording change of at most "
+        f"{MAX_WORDS_PER_LINE} words per line. Read `git diff {base} {fingerprint}` and answer "
+        "this checklist, not the full review:",
+        "- the change matches the intent and the spec;",
+        "- no file that changes behavior is touched, and no changed line does more than the "
+        "classes below say.",
+        *(
+            [
+                "- every statement in the public text snapshot (title, body, squash body) holds "
+                "against this diff, as in a full review;"
+            ]
+            if public_text
+            else []
+        ),
+        "A change that fails the checklist is a FAIL with its findings.",
+        *(f"- {line}" for line in classes),
+    ]
 
 
 def effective_base(

@@ -1,8 +1,9 @@
-"""Run the checks CI runs, locally, with CI's arguments.
+"""Run the checks CI runs, locally.
 
-The command selects the test files of changed modules instead of the whole suite: the
-measured slow test and every path the selector cannot map stay for CI. Commit messages
-of the branch range are checked with the same arguments as CI.
+Lint, docs, extension and commit message checks use CI's arguments. The Python tests do not:
+CI runs `pytest -n auto` on the whole suite, this command runs `pytest` serially on the test
+files of changed modules. The measured slow test and every path the selector cannot map stay
+for CI.
 """
 
 from __future__ import annotations

@@ -224,6 +224,9 @@ class JobConfig:
     # Per repository identity: "infra" reruns a failed CI only after a runner failure and sends
     # a failed workflow step straight to fix. Omitted keeps a rerun of every failed run.
     ci_rerun: Mapping[str, str] | None = None
+    # Per repository identity: round 1 of a code job whose diff cannot alter behavior gets a
+    # short review. Omitted keeps a full review.
+    short_review: Mapping[str, bool] | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -235,6 +238,7 @@ class JobConfig:
             "land_concurrent_ci",
             "land_conflict_fix",
             "ci_rerun",
+            "short_review",
         ):
             if getattr(self, name) is not None:
                 object.__setattr__(self, name, _freeze(getattr(self, name)))
@@ -412,6 +416,12 @@ def _land_conflict_fix(value: object) -> bool:
     return value
 
 
+def _short_review(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("short_review must be true or false")
+    return value
+
+
 CI_RERUN_RULES = ("failed", "infra")
 
 
@@ -518,6 +528,7 @@ def load_job_config(root: Path) -> JobConfig:
         "land_concurrent_ci",
         "land_conflict_fix",
         "ci_rerun",
+        "short_review",
     } != {
         "version",
         "slots",
@@ -618,6 +629,7 @@ def load_job_config(root: Path) -> JobConfig:
         ),
         _repository_settings(obj.get("land_conflict_fix"), "land_conflict_fix", _land_conflict_fix),
         _repository_settings(obj.get("ci_rerun"), "ci_rerun", _ci_rerun),
+        _repository_settings(obj.get("short_review"), "short_review", _short_review),
     )
 
 

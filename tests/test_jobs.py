@@ -501,6 +501,23 @@ def test_ci_rerun_is_keyed_by_repository_and_keeps_today_when_omitted(tmp_path):
     assert load_job_config(root).ci_rerun == {"github.com/sample/project": "infra"}
 
 
+def test_short_review_is_keyed_by_repository_and_keeps_today_when_omitted(tmp_path):
+    root = tmp_path / "off"
+    host_config(root)
+    assert load_job_config(root).short_review is None
+    root = tmp_path / "on"
+    host_config(root, short_review={"github.com/sample/project": True})
+    assert load_job_config(root).short_review == {"github.com/sample/project": True}
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None])
+def test_short_review_is_a_boolean(tmp_path, value):
+    root = tmp_path / "root"
+    host_config(root, short_review={"github.com/sample/project": value})
+    with pytest.raises(ValueError, match="short_review"):
+        load_job_config(root)
+
+
 @pytest.mark.parametrize("value", [True, "all", None])
 def test_ci_rerun_names_a_known_rule(tmp_path, value):
     root = tmp_path / "root"
