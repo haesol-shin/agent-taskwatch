@@ -59,6 +59,7 @@ from .jobs import (
     JobState,
     effective_review_mode,
     follow_links,
+    origin_identity,
     progress_fingerprint,
     review_command,
 )
@@ -496,6 +497,8 @@ def _approval_text(ctx: Ctx) -> str:
             " a finding the review marked as a repeat; neither is required for an untouched"
             " initial result."
             "\nDeclared public-text files are local preparation only, not publication authority."
+            "\nThe End command writes `logs/precheck.log` and `logs/precheck.json` in the job"
+            " folder and may wait for a check slot; that is authorized."
         )
     return text
 
@@ -1113,6 +1116,7 @@ def _review_message(
     review_root: Path,
     scope: review_delta.Scope | None = None,
     dispositions: list[dict] | None = None,
+    short: tuple[str, ...] = (),
 ) -> str:
     job = ctx.job
     prior = [r for r in job.reviews if isinstance(r, Mapping)]
@@ -1145,6 +1149,10 @@ def _review_message(
     ]
     if prior:
         lines += _prior_lines(ctx, prior, review_root, scope)
+    if short:
+        lines += review_delta.short_lines(
+            _review_base(ctx), job.fingerprint, short, bool(job.public_text)
+        )
     candidates = (
         job_findings.bot_dispositions(job, ctx.folder) if dispositions is None else dispositions
     )
@@ -2110,6 +2118,10 @@ def _rereview_scope(ctx: Ctx, base: str) -> review_delta.Scope | None:
         return None
     if not job_findings.accepted(prior[-1]):
         return None  # the last answer was not accepted and nothing changed since
+    if prior[-1].get("short_review"):
+        # No earlier round read the whole result, so the delta of the fix is not enough.
+        reason = "S1: the last review was a short review; no round has read the whole result"
+        return review_delta.Scope("full", (reason,), (), (), "", None, None, None)
     return review_delta.decide(
         ctx.workspace,
         ctx.env,
@@ -2122,6 +2134,21 @@ def _rereview_scope(ctx: Ctx, base: str) -> review_delta.Scope | None:
     )
 
 
+def _short_classes(ctx: Ctx, base: str) -> tuple[str, ...]:
+    """Round 1 of a code job on a host that sets `short_review`: the classes of a diff that
+    cannot alter behavior, else empty for a full review."""
+    job = ctx.job
+    enabled = ctx.config.short_review
+    if not enabled or job.reviews or job.review != "code" or job.review_target is not None:
+        return ()
+    if not job.fingerprint:
+        return ()
+    hosts = tuple({key.split("/", 1)[0] for key in enabled})
+    if not enabled.get(origin_identity(job.target, hosts)):
+        return ()
+    return review_delta.short_review(ctx.workspace, ctx.env, base, job.fingerprint)
+
+
 def _review_step(ctx: Ctx) -> int:
     started = time.monotonic()
     if ctx.job.review_target is not None:
@@ -2132,6 +2159,7 @@ def _review_step(ctx: Ctx) -> int:
     job = ctx.job
     base = _review_base(ctx)
     scope = _rereview_scope(ctx, base)
+    short = _short_classes(ctx, base)
     guidelines = _guidelines(job, ctx.folder)
     name = f"review-{len(job.reviews)}-{len(job.checks)}"
     review_root = ctx.folder / "reviews" / name
@@ -2140,14 +2168,14 @@ def _review_step(ctx: Ctx) -> int:
     snapshot = _snapshot(ctx, review_root)
     dispositions = job_findings.bot_dispositions(job, ctx.folder)
     if _review_mode(ctx) == "print":
-        message = _review_message(ctx, guidelines, False, review_root, scope, dispositions)
+        message = _review_message(ctx, guidelines, False, review_root, scope, dispositions, short)
         text, reply_problem = _print_reply(ctx, message, review_root)
     else:
         reply_problem = ""
         text = _converse(
             ctx,
             ctx.folder / "sessions" / name,
-            lambda r: _review_message(ctx, guidelines, r, review_root, scope, dispositions),
+            lambda r: _review_message(ctx, guidelines, r, review_root, scope, dispositions, short),
             True,
             lambda body: _repair_prompt(ctx, body),
         )
@@ -2163,7 +2191,7 @@ def _review_step(ctx: Ctx) -> int:
         _apply(ctx, lambda j: {**_requeue(j), "error": "; ".join(problems)})
         return 0
     minutes = round((time.monotonic() - started) / 60, 1)
-    record = _judge(ctx, text, snapshot, reply_problem, scope, minutes, base, dispositions)
+    record = _judge(ctx, text, snapshot, reply_problem, scope, minutes, base, dispositions, short)
     digest = job_findings.note_digest(ctx.folder)
     _apply(ctx, lambda j: _review_route(j, record, digest))
     job_findings.sync_index(ctx.jobs.state, ctx.jobs.load()[job.id], ctx.folder, _now())
@@ -2289,6 +2317,7 @@ def _judge(
     minutes: float = 0.0,
     base: str = "",
     dispositions: list[dict] | None = None,
+    short: tuple[str, ...] = (),
 ) -> dict:
     job = ctx.job
     candidates = (
@@ -2321,6 +2350,7 @@ def _judge(
         "new_findings": 0,
         "delta_ratio": scope.ratio if scope else None,
         **({"rereview": scope.record()} if scope else {}),
+        **({"short_review": list(short)} if short else {}),
         **snapshot,
         **({"accepted_check": job.checks[-1]} if job.checks else {}),
     }

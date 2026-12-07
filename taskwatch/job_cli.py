@@ -425,6 +425,7 @@ def _init(root: Path, unit_dir: Path | None) -> dict:
     data.pop("land_concurrent_ci")
     data.pop("land_conflict_fix")
     data.pop("ci_rerun")
+    data.pop("short_review")
     if not config.exists():
         _create_new(config, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
     load_job_config(root)

@@ -1,6 +1,8 @@
 """Round 2 and later of a code review: the delta, and the conditions of a full review."""
 
 import os
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -451,3 +453,144 @@ def test_a_rebase_instead_of_the_merge_keeps_the_full_review(rnd):
         conflict_base=moved,
     )
     assert scope.mode == "full" and scope.remerge == ""
+
+
+# --- short review: the diff classes that cannot alter behavior ---------------------------
+
+
+def short(tmp_path: Path, before: dict[str, str], after: dict[str, str]) -> tuple[str, ...]:
+    repo = make_repo(tmp_path, f"short{sum(1 for _ in tmp_path.iterdir())}")
+    commit(repo, before, "feat: before")
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, after, "fix: after")
+    return review_delta.short_review(repo, os.environ, base, head)
+
+
+PACKAGE = '{\n  "name": "x",\n  "version": "1.2.3",\n  "dependencies": {"left": "^4.5.6"}\n}\n'
+
+
+def test_a_lock_file_alone_is_a_short_review(tmp_path):
+    assert short(
+        tmp_path, {"uv.lock": "a 1.0.0\n"}, {"uv.lock": "a 1.0.1\n", "sub/Cargo.lock": "x\n"}
+    ) == (
+        "sub/Cargo.lock: lock file",
+        "uv.lock: lock file",
+    )
+
+
+@pytest.mark.parametrize("name", ["a.py", "run.sh", "app.ts", "app.js", "Makefile", "notes.txt"])
+def test_any_other_file_beside_a_lock_file_is_a_full_review(tmp_path, name):
+    assert short(tmp_path, {"uv.lock": "a\n"}, {"uv.lock": "b\n", name: "x = 1\n"}) == ()
+
+
+def test_a_manifest_that_changes_only_version_strings_is_short(tmp_path):
+    after = PACKAGE.replace("1.2.3", "1.2.4").replace("^4.5.6", "^4.6.0")
+    classes = short(tmp_path, {"package.json": PACKAGE}, {"package.json": after})
+    assert classes == ("package.json: manifest, version strings only",)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        PACKAGE.replace('"left"', '"right"'),  # another package, same version
+        PACKAGE.replace("}\n}", '},\n  "scripts": {"x": "node a.js"}\n}'),  # added line
+        PACKAGE.replace("^4.5.6", "latest"),  # a version string became a word
+    ],
+)
+def test_a_manifest_change_beyond_version_strings_is_a_full_review(tmp_path, after):
+    assert short(tmp_path, {"package.json": PACKAGE}, {"package.json": after}) == ()
+
+
+def test_markdown_wording_up_to_three_words_per_line_is_short(tmp_path):
+    before = {"docs/a.md": "One two three four five.\nUnchanged line here.\n"}
+    after = {"docs/a.md": "One 2 3 four five.\nUnchanged line here.\n"}
+    assert short(tmp_path, before, after) == ("docs/a.md: Markdown, at most 3 words per line",)
+
+
+def test_markdown_that_rewrites_more_than_three_words_in_a_line_is_a_full_review(tmp_path):
+    before = {"a.md": "One two three four five.\n"}
+    assert short(tmp_path, before, {"a.md": "One 2 3 4 5.\n"}) == ()
+
+
+def test_a_new_markdown_file_or_a_security_path_is_a_full_review(tmp_path):
+    assert short(tmp_path, {"a.md": "x\n"}, {"b.md": "x\n"}) == ()
+    assert short(tmp_path, {"uv.lock": "a\n"}, {"uv.lock": "b\n", ".github/x.md": "x\n"}) == ()
+
+
+def test_an_empty_diff_is_no_short_review(tmp_path):
+    repo = make_repo(tmp_path, "empty")
+    head = git(repo, "rev-parse", "HEAD")
+    assert review_delta.short_review(repo, os.environ, head, head) == ()
+
+
+@pytest.fixture
+def short_env(unit_env):
+    git(
+        Path(unit_env.get().target),
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/sample/project.git",
+    )
+    # The job's own check wants an out.txt this diff must not contain.
+    unit_env.put("check", check_command=(sys.executable, "-c", "pass"))
+    return unit_env
+
+
+def enable(env: UnitEnv, value: bool = True) -> None:
+    env.config = replace(env.config, short_review={"github.com/sample/project": value})
+
+
+def review_prompt(env: UnitEnv, files: dict[str, str]) -> str:
+    env.scenario([REPLY])
+    commit(env.tree, files, "feat(x): add\n\nWhy.")
+    assert env.problems() == []
+    assert env.run("review") == 0
+    return env.prompts()[-1]
+
+
+def test_a_lock_only_result_gets_a_short_round_when_the_host_opts_in(short_env):
+    enable(short_env)
+    prompt = review_prompt(short_env, {"uv.lock": "a 1.0.0\n"})
+    assert "This is a short review." in prompt and "- uv.lock: lock file" in prompt
+    assert f"git diff {short_env.get().base} {short_env.get().fingerprint}" in prompt
+    assert short_env.get().reviews[-1]["short_review"] == ("uv.lock: lock file",)
+
+
+def test_a_short_round_with_public_text_still_checks_that_text(short_env):
+    enable(short_env)
+    prompt = review_prompt(short_env, {"uv.lock": "a 1.0.0\n"})
+    assert "every statement in the public text snapshot" in prompt
+
+
+def test_a_short_round_without_public_text_has_no_such_item():
+    lines = review_delta.short_lines("b", "f", ["uv.lock: lock file"])
+    assert "public text" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize("files", [{"a.py": "x = 1\n"}, {"uv.lock": "a\n", "run.sh": "ls\n"}])
+def test_a_script_hunk_keeps_the_full_review(short_env, files):
+    enable(short_env)
+    prompt = review_prompt(short_env, files)
+    assert "short review" not in prompt
+    assert "short_review" not in short_env.get().reviews[-1]
+
+
+@pytest.mark.parametrize("value", [None, False])
+def test_a_host_without_the_key_or_with_false_keeps_the_full_review(short_env, value):
+    if value is not None:
+        enable(short_env, value)
+    prompt = review_prompt(short_env, {"uv.lock": "a 1.0.0\n"})
+    assert "short review" not in prompt
+    assert "short_review" not in short_env.get().reviews[-1]
+
+
+def test_the_round_after_a_short_review_reads_the_whole_result(short_env):
+    enable(short_env)
+    review_prompt(short_env, {"uv.lock": "a 1.0.0\n"})
+    prior = short_env.get().to_json()["reviews"]
+    short_env.put("deliver_pending", reviews=tuple(prior))
+    short_env.scenario([REPLY])
+    prompt = second_round(short_env, {"uv.lock": "a 1.0.1\n"})
+    assert "and a full review" in prompt and "S1:" in prompt
+    assert short_env.get().reviews[-1]["rereview"]["mode"] == "full"

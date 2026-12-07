@@ -16,8 +16,9 @@ The project uses [uv](https://docs.astral.sh/uv/).
 uv run python scripts/check_fast.py
 ```
 
-The command runs CI's lint, docs, commit message, Python test and extension checks with the same
-arguments, and selects only the test files of changed modules. The commit check reads the range
+The command runs CI's lint, docs, commit message and extension checks with the same arguments. It
+runs the Python tests serially, only the test files of changed modules, where CI runs
+`pytest -n auto` on the whole suite. The commit check reads the range
 from the merge base to `HEAD`; the measured slow test, paths it cannot map and the extension
 smoke stay in CI, which still runs the full suite on the pull request.
 
