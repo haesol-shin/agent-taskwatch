@@ -162,7 +162,7 @@ def test_closed_input_and_zero_exit_are_not_success(tmp_path):
     with pytest.raises(agent_process.RunError, match="stdin feed") as raised:
         launch(
             tmp_path,
-            "import os; os.close(0); os.write(1, b'not consumed'); os._exit(0)",
+            "import os; os.write(1, b'not consumed'); os.close(0); os._exit(0)",
             "x" * (4 * 1024 * 1024),
         )
     assert raised.value.returncode is None

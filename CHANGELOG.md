@@ -41,6 +41,7 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 - A code review judges the design first, with named dimensions for complexity, data lifetime, failure modes, performance, test validity and extensibility, reads every implementation of a changed port, treats a data lifetime, persistence or concurrency violation on a realistic path as P1, and runs or reproduces the restart, cancel and streaming paths the change adds ([review](docs/review/code.md), [severity](docs/review/common.md)).
 
 ### Fixed
+- An omp session whose output closed just before the process was reaped now reports its real exit code instead of `code None`.
 - Resuming a squash landing stopped by a moved base before publication sends it back to fix with any conflict paths, then starts a new landing with the repaired merge base and a fresh update budget ([base update](docs/configuration.md#base-update)).
 - When a prompt ends in HTTP 429 after model fallbacks, the job retries at the earliest recovery time reported by a model it tried. The earliest hint also wins when one diagnostic contains several ([rate limits](docs/configuration.md#rate-limits)).
 - A fix message includes every pending review, check and CI failure, even when the approved plan was amended or a newer failure was recorded.
