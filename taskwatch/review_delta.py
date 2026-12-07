@@ -396,7 +396,7 @@ def check_line(checks: Sequence[Mapping]) -> str:
     state = "passed" if check.get("ok") else "did not pass"
     return (
         f"Last check: {state}, exit code {check.get('exit_code')}, log {check.get('log')}. "
-        "Do not run again what it ran; read its log when a claim depends on it."
+        "It is the test evidence (K-11); read its log when a claim depends on it."
     )
 
 

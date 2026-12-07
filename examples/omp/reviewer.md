@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: "Read-only independent review against the intent and the spec"
-tools: read, find, grep, glob, bash
+tools: read, find, grep, glob, bash, wait
 spawns: scout
 model: "@slow"
 ---

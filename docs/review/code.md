@@ -51,7 +51,7 @@ Use this file with the common guidelines when the deliverable is a code change.
 
 **K-10.** Docs, error messages, and tests that still describe the old behavior are findings when the change left them that way.
 
-**K-11.** If the assignment includes test or CI output, a failure caused by the change is a finding. The check record for the reviewed fingerprint is the test evidence: the check command argv, its exit status and its log, which may show a subset of the tests. A check older than the current fingerprint is not evidence. Run targeted tests where a finding needs them and do not run the check command again. In the verdict, say which tests and commands you ran, or that tests were not checked. When the change adds a restart, cancel, or streaming path that the repository can run, run it or reproduce it; the code alone does not show the path works.
+**K-11.** If the assignment includes test or CI output, a failure caused by the change is a finding. The check record for the reviewed fingerprint is the test evidence: the check command argv, its exit status and its log, which may show a subset of the tests. A check older than the current fingerprint is not evidence. This holds in every round. Run a test only to confirm a defect you suspect from reading, when the record shows no run that covers it, and say in `checked` which test and why. Do not run the check command again, and do not run a test the check left to CI; it stays in `not_checked`. A job without `land` has no CI evidence in the review, so its CI-only tests stay in `not_checked` and the owner sees that line. Run a test in the foreground; if your tool moves it to the background, wait with the tool's own wait, never with sleep or by polling, and put a run that cannot finish in `not_checked`. In the verdict, say which tests and commands you ran, or that tests were not checked. When the change adds a restart, cancel, or streaming path that the repository can run and you suspect it fails, reproduce it; the code alone does not show the path works.
 
 ## Public text
 
@@ -79,12 +79,12 @@ Use these rules when the assignment names public text: the step commit messages,
 
 **K-20.** A round the message calls a delta round reviews the fix, not the whole job again. Do these, in this order:
 
-1. Close each prior finding. Run the condition that first showed it, and say in `checked` what you ran.
+1. Close each prior finding with the evidence that first showed it; a finding a run showed is closed by the new check record, and a new run follows the test rule of the failure modes section. Say in `checked` what you used.
 2. Read every changed line of the delta. The message names the two fingerprints, the files and the `git diff --stat`.
 3. For each function, configuration key, option or phrase the delta changed, grep for its users and for the documents that quote it, and read those places.
 4. If the message names files no earlier round saw, read each in full as in a first review.
 5. If the message lists repeated finding ids, search the whole result for the same cause of each repeat and report all its locations in one finding under the [grouping rule](common.md#grouping). Do not read untouched code outside the places already required above or found by the sweep.
-6. The message gives the last check result. Do not run again what it ran.
+6. The message gives the last check result. Test evidence follows the test rule of the failure modes section.
 
 **K-21.** List in `checked` what you read outside the delta, and in `not_checked` what you skipped. If the delta changed a function, key or phrase and you read none of its users, say why in `not_checked`.
 
