@@ -186,6 +186,8 @@ def fill(value, sha):
 
 
 def listing_of_runs(sha):
+    if take("ci_read_fail"):
+        fail()
     calls = state.get("ci_calls", 0)
     state["ci_index"] = min(calls, len(state["ci"]) - 1)
     state["ci_calls"] = calls + 1
@@ -245,7 +247,11 @@ def api():
     elif path == base + "/actions/runs":
         listing_of_runs(query["head_sha"][0])
     elif path.endswith("/jobs"):
-        pages([{"jobs": []}])
+        sha = next(iter(state["pulls"].values()))["head_sha"]
+        run_id = path.split("/")[-2]
+        # Only the failed-step screen reads `filter=latest`; attempt history stays empty.
+        rows = state.get("jobs", {}).get(run_id, []) if query.get("filter") == ["latest"] else []
+        pages([{"jobs": fill(rows, sha)}])
     elif path.startswith(base + "/actions/runs/"):
         sha = next(iter(state["pulls"].values()))["head_sha"]
         run_id = path.rsplit("/", 1)[1]
@@ -1860,6 +1866,76 @@ def test_a_frozen_run_that_fails_again_parks_and_keeps_its_spent_budget(make):
     lab.resume()
     lab.finish()
     assert lab.forge()["reruns"] == [51] and lab.writes().count("pr merge") == 1
+
+
+INFRA_HOST = {"ci_rerun": {"github.com/sample/project": "infra"}}
+
+
+def job_row(run_id, steps):
+    return {
+        "id": run_id + 100,
+        "run_id": run_id,
+        "head_sha": "@H@",
+        "conclusion": "failure",
+        "name": "unit",
+        "html_url": "https://github.com/sample/project/actions/runs/1/job/1",
+        "steps": [{"name": name, "conclusion": result} for name, result in steps],
+    }
+
+
+def test_infra_rule_sends_a_failed_test_step_to_fix_without_a_rerun(make):
+    lab = make(window=60, host=INFRA_HOST, ci_fix_max=1)
+    lab.accept()
+    steps = [("Set up job", "success"), ("Run tests", "failure")]
+    failed = [ci([run_row(51, conclusion="failure"), push_run()])]
+    lab.edit(ci=failed, jobs={"51": [job_row(51, steps)]})
+    job = lab.drive(lambda j: j.stage == "fix")
+    assert job.resume_stage == "fix"
+    assert [r["reason"] for r in lab.land()["returns"]] == ["ci_failed"]
+    assert lab.writes() == ["pr create"]
+
+
+def test_infra_rule_still_reruns_a_run_that_lost_its_runner(make):
+    lab = make(window=60, host=INFRA_HOST)
+    lab.accept()
+    lost = [job_row(51, [("Set up job", "failure")]), job_row(52, [("Complete job", "failure")])]
+    lab.edit(
+        ci=FAILED_PAIR,
+        jobs={"51": lost[:1], "52": lost[1:]},
+        rerun_to={"51": FIXED, "52": FIXED},
+    )
+    lab.finish()
+    assert lab.forge()["reruns"] == [51, 52]
+
+
+def test_infra_rule_sends_the_whole_round_to_fix_when_one_run_failed_a_step(make):
+    lab = make(window=60, host=INFRA_HOST, ci_fix_max=1)
+    lab.accept()
+    jobs = {
+        "51": [job_row(51, [("Set up job", "failure")])],
+        "52": [job_row(52, [("Run tests", "failure")])],
+    }
+    lab.edit(ci=FAILED_PAIR, jobs=jobs)
+    lab.drive(lambda j: j.stage == "fix")
+    assert lab.writes() == ["pr create"]
+
+
+def test_a_failed_read_of_ci_state_is_polled_again(make):
+    lab = make(window=90)
+    lab.accept()
+    lab.edit(ci=GREEN, ci_read_fail=1)
+    lab.finish()
+    assert lab.writes() == ["pr create", "pr merge"]
+
+
+def test_the_third_failed_read_in_a_row_stops_and_an_answer_never_retries():
+    read = job_land.Transaction.failed_read
+    error = job_land.forge.ForgeError("command failed")
+    assert read(0, error) == 1 and read(1, error) == 2
+    with pytest.raises(job_land.forge.ForgeError):
+        read(2, error)
+    with pytest.raises(job_land.forge.Mismatch):
+        read(0, job_land.forge.Mismatch("head differs"))
 
 
 # --- L6: merge -------------------------------------------------------------------------------

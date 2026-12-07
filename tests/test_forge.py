@@ -673,6 +673,42 @@ def test_rerun_uses_observed_failed_run(forge):
     assert forge.observed()["reruns"] == [51]
 
 
+def failed_job(head, steps, *, run_id=51, conclusion="failure"):
+    return {
+        "id": 71,
+        "run_id": run_id,
+        "head_sha": head,
+        "conclusion": conclusion,
+        "name": "unit",
+        "html_url": "https://github.com/sample/project/actions/runs/51/job/71",
+        "steps": [{"name": name, "conclusion": result} for name, result in steps],
+    }
+
+
+@pytest.mark.parametrize(
+    ("steps", "runner"),
+    [
+        ([("Set up job", "failure")], True),
+        ([("Set up job", "success"), ("Complete job", "failure")], True),
+        ([("Set up job", "success"), ("Run tests", "failure"), ("Complete job", "success")], False),
+        ([("Run tests", "failure"), ("Complete job", "failure")], False),
+        ([], True),
+    ],
+)
+def test_a_failed_run_is_a_runner_failure_only_without_a_failed_workflow_step(forge, steps, runner):
+    forge.data["jobs"] = [[failed_job(forge.head, steps)]]
+    forge.save()
+    assert forge.client.runner_failure(forge.repo, 51, forge.head) is runner
+
+
+def test_a_failed_workflow_step_in_any_job_is_no_runner_failure(forge):
+    lost = failed_job(forge.head, [("Set up job", "failure")])
+    broken = {**failed_job(forge.head, [("Run tests", "failure")]), "id": 72}
+    forge.data["jobs"] = [[lost], [broken]]
+    forge.save()
+    assert forge.client.runner_failure(forge.repo, 51, forge.head) is False
+
+
 @pytest.mark.parametrize("field", ["id", "head", "repo", "success", "pending", "cancelled"])
 def test_rerun_refuses_wrong_or_nonfailed_run_without_writing(forge, field):
     row = forge.data["run_details"]["51"]

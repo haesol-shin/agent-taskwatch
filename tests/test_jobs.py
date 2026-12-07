@@ -492,6 +492,23 @@ def test_land_conflict_fix_is_keyed_by_repository_and_off_when_omitted(tmp_path)
         load_job_config(root)
 
 
+def test_ci_rerun_is_keyed_by_repository_and_keeps_today_when_omitted(tmp_path):
+    root = tmp_path / "off"
+    host_config(root)
+    assert load_job_config(root).ci_rerun is None
+    root = tmp_path / "on"
+    host_config(root, ci_rerun={"github.com/sample/project": "infra"})
+    assert load_job_config(root).ci_rerun == {"github.com/sample/project": "infra"}
+
+
+@pytest.mark.parametrize("value", [True, "all", None])
+def test_ci_rerun_names_a_known_rule(tmp_path, value):
+    root = tmp_path / "root"
+    host_config(root, ci_rerun={"github.com/sample/project": value})
+    with pytest.raises(ValueError, match="ci_rerun"):
+        load_job_config(root)
+
+
 @pytest.mark.parametrize("value", [0, 1, "true", None])
 def test_land_conflict_fix_must_be_a_boolean(tmp_path, value):
     root = tmp_path / "root"

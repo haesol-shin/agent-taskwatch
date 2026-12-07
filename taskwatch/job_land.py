@@ -142,6 +142,9 @@ def green_changed(saved, current):
 # How long a merged commit may take to register its default-branch push workflows.
 POST_MERGE_GRACE = 15
 
+# Failed reads of CI state in a row that stop a landing; one failed read is polled again.
+FAILED_READS = 3
+
 
 # Bounds of the evidence a CI fix round carries to the worker.
 CI_FIX_CHECKS = 10
@@ -1926,10 +1929,18 @@ class Transaction:
                 last_error="",
                 phase="ci",
             )
+        failed_reads = 0
         while True:
             if time.time() >= self.state["ci_deadline"]:
                 raise LandStop("land_ci_failed", "CI observation deadline expired")
-            evidence, apps, _ = self.observe_ci()
+            try:
+                evidence, apps, _ = self.observe_ci()
+            except forge.ForgeError as exc:
+                failed_reads = self.failed_read(failed_reads, exc)
+                self.wait(min(20, max(0, self.state["ci_deadline"] - time.time())))
+                continue
+            if evidence.state != "failed":
+                failed_reads = 0
             if time.time() >= self.state["ci_deadline"]:
                 raise LandStop("land_ci_failed", "CI observation deadline expired during query")
             if evidence.state == "success":
@@ -1952,8 +1963,32 @@ class Transaction:
                 self.wait(min(remaining, self.state["ci_deadline"] - time.time()))
                 continue
             if evidence.state == "failed":
-                self.rerun(evidence)
+                failed_reads = self.answer_failure(evidence, failed_reads)
             self.wait(min(20, max(0, self.state["ci_deadline"] - time.time())))
+
+    def answer_failure(self, evidence, failed_reads):
+        """Rerun a failed round, or poll again when the screening read of its jobs failed."""
+        try:
+            self.screen_failure(evidence)
+        except forge.ForgeError as exc:
+            return self.failed_read(failed_reads, exc)
+        self.rerun(evidence)
+        return 0
+
+    @staticmethod
+    def failed_read(count, exc):
+        """A failed read of CI state is no observation: poll again, stop after three in a row.
+
+        A mismatch or an unsupported repository is an answer, not a transient read error.
+        """
+        if isinstance(exc, (forge.Mismatch, forge.Unsupported, forge.Uncertain)):
+            raise exc
+        if count + 1 >= FAILED_READS:
+            raise exc
+        return count + 1
+
+    def rerun_class(self):
+        return (self.ctx.config.ci_rerun or {}).get(self.repo.identity.lower(), "failed")
 
     def rerun(self, evidence):
         failed = [e for e in evidence.evidence if e.kind == "run" and e.conclusion == "failure"]
@@ -1979,6 +2014,22 @@ class Transaction:
             frozen = {**frozen, run_id: {**saved, "issued": True}}
             self.save(rerun_round=frozen, phase="rerun")
             self.api.rerun_failed_run(self.repo, int(run_id), self.state["H"])
+
+    def screen_failure(self, evidence):
+        """With `ci_rerun: infra`, a failed step of the workflow's own is not cured by a rerun.
+
+        Screens the first round only; a frozen round keeps its own rule.
+        """
+        if self.rerun_class() != "infra" or "rerun_round" in self.state:
+            return
+        for run in evidence.evidence:
+            if run.kind == "run" and run.conclusion == "failure":
+                if not self.api.runner_failure(self.repo, run.id, self.state["H"]):
+                    raise LandStop(
+                        "land_ci_failed",
+                        f"CI run {run.id} failed in a workflow step",
+                        fixable=True,
+                    )
 
     def bot(self):
         if self.state.get("bot") is None:
@@ -2224,8 +2275,17 @@ class Transaction:
                 "entry": entry,
             }
             self.save(post_merge_ci=saved, phase="post_merge_ci")
+        failed_reads = 0
         while True:
-            evidence = self.api.inspect_merged_ci(self.repo, sha, exclude_apps=apps)
+            try:
+                evidence = self.api.inspect_merged_ci(self.repo, sha, exclude_apps=apps)
+            except forge.ForgeError as exc:
+                failed_reads = self.failed_read(failed_reads, exc)
+                if time.time() >= saved["deadline"]:
+                    raise
+                self.wait(min(20, saved["deadline"] - time.time()))
+                continue
+            failed_reads = 0
             saved = {**saved, "evidence": [asdict(e) for e in evidence.evidence]}
             if not any(e.kind == "run" for e in evidence.evidence):
                 end = min(saved["started_at"] + POST_MERGE_GRACE, saved["deadline"])

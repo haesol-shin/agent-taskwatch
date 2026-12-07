@@ -51,6 +51,10 @@ class Uncertain(ForgeError):
     """A write may have happened; reconcile stable identity before issuing it again."""
 
 
+# Steps GitHub itself runs around a job's own steps; failing there means the runner failed.
+RUNNER_STEPS = ("Set up job", "Complete job")
+
+
 def command_timeout(exc: subprocess.TimeoutExpired) -> str:
     """A timeout that names the whole shell-joined command, so a stop record says what hung."""
     argv = exc.cmd if isinstance(exc.cmd, (list, tuple)) else [exc.cmd]
@@ -1079,6 +1083,33 @@ class GitHub:
                 }
             )
         return failed
+
+    def runner_failure(self, repo: Repository, run_id: int, head_sha: str) -> bool:
+        """Whether a failed run lost its runner: no failed job has a failed step of the workflow.
+
+        A failed job without a failed step, or one that failed only in GitHub's own `Set up job`
+        or `Complete job` step, never ran the workflow's code to a verdict, so a rerun can help.
+        """
+        run_id = _int(run_id)
+        rows = self._rows(
+            repo,
+            f"{self._path(repo)}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+            "jobs",
+        )
+        for row in rows:
+            if (
+                _int(row.get("run_id")) != run_id
+                or _sha(row.get("head_sha")) != head_sha
+                or row.get("conclusion") != "failure"
+            ):
+                continue
+            steps = [_object(step) for step in _list(row.get("steps"))]
+            if any(
+                s.get("conclusion") == "failure" and s.get("name") not in RUNNER_STEPS
+                for s in steps
+            ):
+                return False
+        return True
 
     def job_log_tail(self, repo: Repository, job_id: int, lines: int) -> str:
         """The last `lines` lines of one Actions job log; `gh api` follows the log redirect."""

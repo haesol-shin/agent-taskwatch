@@ -221,6 +221,9 @@ class JobConfig:
     # Per repository identity: a base conflict at landing returns to fix in the same job and
     # CHANGELOG merges follow the committed attributes. Omitted keeps the owner stop.
     land_conflict_fix: Mapping[str, bool] | None = None
+    # Per repository identity: "infra" reruns a failed CI only after a runner failure and sends
+    # a failed workflow step straight to fix. Omitted keeps a rerun of every failed run.
+    ci_rerun: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -231,6 +234,7 @@ class JobConfig:
             "worktree_setup_commands",
             "land_concurrent_ci",
             "land_conflict_fix",
+            "ci_rerun",
         ):
             if getattr(self, name) is not None:
                 object.__setattr__(self, name, _freeze(getattr(self, name)))
@@ -408,6 +412,15 @@ def _land_conflict_fix(value: object) -> bool:
     return value
 
 
+CI_RERUN_RULES = ("failed", "infra")
+
+
+def _ci_rerun(value: object) -> str:
+    if value not in CI_RERUN_RULES:
+        raise ValueError(f"ci_rerun must be one of: {', '.join(CI_RERUN_RULES)}")
+    return value
+
+
 def _merge_method(value: object) -> str:
     if value not in MERGE_METHODS:
         raise ValueError(f"merge_method must be one of: {', '.join(MERGE_METHODS)}")
@@ -504,6 +517,7 @@ def load_job_config(root: Path) -> JobConfig:
         "worktree_setup_commands",
         "land_concurrent_ci",
         "land_conflict_fix",
+        "ci_rerun",
     } != {
         "version",
         "slots",
@@ -603,6 +617,7 @@ def load_job_config(root: Path) -> JobConfig:
             obj.get("land_concurrent_ci"), "land_concurrent_ci", _land_concurrent_ci
         ),
         _repository_settings(obj.get("land_conflict_fix"), "land_conflict_fix", _land_conflict_fix),
+        _repository_settings(obj.get("ci_rerun"), "ci_rerun", _ci_rerun),
     )
 
 
