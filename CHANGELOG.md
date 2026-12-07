@@ -5,6 +5,7 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 ## [Unreleased]
 
 ### Added
+- Reviewers take the accepted check record as test evidence in every round and run a test only to confirm a suspected defect (K-11), and a writer checks its public text and docs against the review text rules before it ends the step.
 - Hosts can opt in to [heavy commands](docs/configuration.md#heavy-commands) so worker test commands share check slots instead of starting together under load.
 - A submission can name `review_mode` (`rpc` or `print`) so a host that keeps the omp RPC review sends chosen jobs to a print reviewer, which the new optional host `print_review_command` supplies. A job that names no mode follows the host setting as before, and a print job without a command never falls back to RPC ([reviewer other than omp](docs/configuration.md#reviewer-other-than-omp)).
 - A host can name `worktree_setup_commands` per repository, steps such as `poetry install` or `npm ci` that run in a new job worktree before the worker starts, so the check finds its tools instead of stopping the job to ask for an install. A failed step stops the job with its exit code and log path ([worktree setup commands](docs/configuration.md#worktree-setup-commands)).

@@ -90,6 +90,8 @@ A finding line may carry `repeat_of`, the id `r<round>.F<n>` of an earlier findi
 
 For a code job, taskwatch, not the reviewer, decides whether round 2 and later read just the fix (a delta round) or the whole result (a full review). The message of every such round holds the prior findings with the worker's record of each, the previously reviewed and current fingerprints, `git diff --stat` and the changed files of the delta (the diff from the last reviewed commit to the current one), the last check result, and the delta as a share of the first review's diff. The [code guidelines](review/code.md#re-review) give the steps of a delta round (K-20 and K-21) and the judgment of a full review (K-22).
 
+The last check result is the test evidence of every round; [K-11](review/code.md) says when a reviewer may run a test and how CI-only tests are reported.
+
 A full review reads the whole result and judges it as a later round. The table gives the scope conditions and their effects. The thresholds are starting guesses, not measurements; tune them on the round records below after about ten jobs.
 
 | Code | Holds when | Effect |

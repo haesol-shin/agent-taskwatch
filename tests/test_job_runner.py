@@ -1150,6 +1150,7 @@ def test_code_review_message_states_the_check_that_ran(tmp_path, monkeypatch):
     assert f"Check command: {shlex.join(env.get().check_command)}" in message
     assert f"Check record: exit status {record['exit_code']}, log {record['log']}" in message
     assert "check older than that fingerprint is not evidence" in message
+    assert "Rule K-11 says when" in message
     assert "full suite" not in message
 
 

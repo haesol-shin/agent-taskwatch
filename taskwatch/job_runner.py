@@ -940,8 +940,8 @@ def _subject_lines(ctx: Ctx) -> list[str]:
             lines += [
                 "That record is the test evidence for the result fingerprint above: it shows the",
                 "command that ran, its exit status and its log, which may show a subset of the",
-                "tests. A check older than that fingerprint is not evidence. Run targeted tests",
-                "only where a finding needs them; do not run the check command again.",
+                "tests. A check older than that fingerprint is not evidence. Rule K-11 says when",
+                "a test may run beyond it; do not run the check command again.",
             ]
         return [
             *lines,

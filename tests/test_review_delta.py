@@ -257,6 +257,7 @@ def test_the_second_round_message_holds_the_delta_the_check_and_the_ratio(unit_e
     assert "Files the delta touches: big.txt" in prompt
     assert "git diff --stat of the delta:" in prompt and "big.txt | 2 +-" in prompt
     assert "Last check: passed, exit code 0, log " in prompt
+    assert "test evidence (K-11)" in prompt and "Do not run again" not in prompt
     assert "Findings of the last review:" in prompt and "No findings." in prompt
     assert "a full review" not in prompt
 
