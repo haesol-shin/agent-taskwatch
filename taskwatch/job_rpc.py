@@ -336,12 +336,21 @@ class RpcClient:
                 if value:
                     return value
                 if self._closed:
-                    code = self._proc.poll() if self._proc else None
+                    code = self._exit_code()
                     raise RpcError(f"omp exited (code {code}) while waiting for {what}")
                 remaining = (limit() if limit is not None else fixed) - time.monotonic()
                 if remaining <= 0:
                     raise RpcTimeout(f"timed out waiting for {what}")
                 self._cv.wait(min(remaining, 0.2))
+
+    def _exit_code(self) -> int | None:
+        # Stdout reaches EOF before the child is reaped, so poll() can still be None.
+        if self._proc is None:
+            return None
+        try:
+            return self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return None
 
     def _send(self, obj: dict) -> None:
         line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
