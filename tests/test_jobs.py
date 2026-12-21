@@ -1819,3 +1819,19 @@ def test_the_host_print_review_command_is_validated(tmp_path, extra, message):
     host_config(root, **extra)
     with pytest.raises(ValueError, match=message):
         load_job_config(root)
+
+
+def test_cleanup_days_defaults_to_14_and_is_a_positive_integer(tmp_path):
+    root = tmp_path / "root"
+    host_config(root)
+    assert load_job_config(root).cleanup_days == 14
+    host_config(root, cleanup_days=3)
+    assert load_job_config(root).cleanup_days == 3
+
+
+@pytest.mark.parametrize("value", [True, None, "14", 1.5, 0, -1])
+def test_an_invalid_cleanup_days_is_a_config_error(tmp_path, value):
+    root = tmp_path / "root"
+    host_config(root, cleanup_days=value)
+    with pytest.raises(ValueError, match="cleanup_days"):
+        load_job_config(root)
