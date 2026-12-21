@@ -41,6 +41,7 @@ MIN_REVIEWS = 1
 MAX_REVIEWS = 5
 DEFAULT_MAX_REVIEWS = 3
 DEFAULT_MAX_CHECKS = 8
+DEFAULT_CLEANUP_DAYS = 14
 MAX_RECOVERIES = 3
 MERGE_METHODS = ("squash", "merge")
 MAX_CI_FIXES = 10
@@ -136,6 +137,8 @@ class JobState:
     base_predecessor: str = ""
     workspace_state: str = ""
     branch_state: str = ""
+    # Set once the scan removed an old job's rebuildable folders: "<date> freed <n> bytes".
+    deep_cleanup: str = ""
     # Code jobs. New submissions declare one complete-result publication unit:
     # [{"id", "base", "head"}]. Historical records may contain multiple units.
     # Their text files live in the job folder under pr/<id>/.
@@ -227,6 +230,8 @@ class JobConfig:
     # Per repository identity: round 1 of a code job whose diff cannot alter behavior gets a
     # short review. Omitted keeps a full review.
     short_review: Mapping[str, bool] | None = None
+    # Days after a job ends before the scan removes its build folders and code copies.
+    cleanup_days: int = DEFAULT_CLEANUP_DAYS
 
     def __post_init__(self) -> None:
         for name in (
@@ -467,6 +472,12 @@ def _heavy_commands(obj: dict, check_slots: int | None) -> tuple[str, ...] | Non
     return tuple(dict.fromkeys(names))
 
 
+def _cleanup_days(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("cleanup_days must be a positive integer")
+    return value
+
+
 def _max_checks(value: object) -> int:
     if type(value) is not int or value < 1:
         raise ValueError("max_checks must be a positive integer")
@@ -529,6 +540,7 @@ def load_job_config(root: Path) -> JobConfig:
         "land_conflict_fix",
         "ci_rerun",
         "short_review",
+        "cleanup_days",
     } != {
         "version",
         "slots",
@@ -630,6 +642,7 @@ def load_job_config(root: Path) -> JobConfig:
         _repository_settings(obj.get("land_conflict_fix"), "land_conflict_fix", _land_conflict_fix),
         _repository_settings(obj.get("ci_rerun"), "ci_rerun", _ci_rerun),
         _repository_settings(obj.get("short_review"), "short_review", _short_review),
+        _cleanup_days(obj.get("cleanup_days", DEFAULT_CLEANUP_DAYS)),
     )
 
 
@@ -1741,7 +1754,7 @@ def _validate_controls(job: dict) -> None:
     ):
         if not isinstance(job.get(key), str):
             raise RecordError(f"jobs.jsonl: invalid {key}")
-    for key in ("base", "base_note", "branch", "workspace_state", "branch_state"):
+    for key in ("base", "base_note", "branch", "workspace_state", "branch_state", "deep_cleanup"):
         if not isinstance(job.get(key, ""), str):
             raise RecordError(f"jobs.jsonl: invalid {key}")
     if job.get("spec_mode", "full") not in SPEC_MODES:

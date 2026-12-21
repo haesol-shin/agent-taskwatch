@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import tarfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -933,3 +934,96 @@ def test_lineage_base_of_a_plain_cancel_is_refused(tmp_path, remote):
     _hand_landed(jobs, predecessor)
     with pytest.raises(job_workspace.WorkspaceError, match="verified landing"):
         job_workspace.prepare(successor, ENV, jobs)
+
+
+# --- deep cleanup of an old job -------------------------------------------------------------
+
+AGED = 15 * 86400.0
+
+
+def test_old_dirty_worktree_is_saved_as_a_patch_and_a_tar_then_removed(board):
+    job_id, path = settled(board)
+    (path / "out.txt").write_bytes(b"changed\x00\xff\n")
+    (path / "notes").mkdir()
+    (path / "notes" / "new.ipynb").write_text("untracked\n", encoding="utf-8")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    job = board.get(job_id)
+    outputs = board.jobs.folder(job) / "outputs"
+    assert job.workspace_state == "removed (saved uncommitted work)" and not path.exists()
+    assert job.deep_cleanup
+    assert b"out.txt" in (outputs / "uncommitted.patch").read_bytes()
+    with tarfile.open(outputs / "untracked.tar") as tar:
+        assert tar.getnames() == ["notes/new.ipynb"]
+        assert tar.extractfile("notes/new.ipynb").read() == b"untracked\n"
+    assert job.branch_state == "kept"  # the branch holds the commits and is not integrated
+
+
+def test_a_young_dirty_worktree_stays_as_today(board):
+    job_id, path = settled(board)
+    (path / "scratch.txt").write_text("untracked\n", encoding="utf-8")
+    board.finish_step(job_id, "done")
+    board.scan(13 * 86400.0)
+    job = board.get(job_id)
+    assert path.exists() and job.workspace_state.startswith("kept: ")
+    assert not (board.jobs.folder(job) / "outputs" / "uncommitted.patch").exists()
+
+
+def test_a_failed_save_keeps_the_worktree_and_records_why_then_retries(board):
+    job_id, path = settled(board)
+    (path / "scratch.txt").write_text("untracked\n", encoding="utf-8")
+    outputs = board.jobs.folder(board.get(job_id)) / "outputs"
+    outputs.write_text("a file where the folder should be\n", encoding="utf-8")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    job = board.get(job_id)
+    assert path.exists() and (path / "scratch.txt").exists()
+    assert job.workspace_state.startswith("kept: could not save") and not job.deep_cleanup
+    outputs.unlink()
+    board.scan()
+    job = board.get(job_id)
+    assert job.workspace_state == "removed (saved uncommitted work)" and not path.exists()
+    assert (outputs / "untracked.tar").is_file() and job.deep_cleanup
+
+
+def test_an_old_orphan_folder_is_deleted(board):
+    job_id = board.add(target="repo")
+    folder = board.jobs.folder(board.get(job_id))
+    path = folder / "worktree"
+    path.mkdir()
+    (path / "leftover.txt").write_text("x\n", encoding="utf-8")
+    board.set(job_id, workspace=str(path), workspace_state="active")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    job = board.get(job_id)
+    assert not path.exists() and job.workspace_state.startswith("removed")
+    assert (folder / "inputs").is_dir() and job.deep_cleanup
+
+
+def test_a_worktree_path_outside_the_job_folder_is_never_touched(board, tmp_path):
+    job_id = board.add(target="repo")
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    (stray / "file").write_text("x\n", encoding="utf-8")
+    board.set(job_id, workspace=str(stray), workspace_state="active")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    assert (stray / "file").exists()
+    assert board.get(job_id).workspace_state == "kept: orphan"
+
+
+def test_a_nested_git_repository_is_saved_whole_before_the_worktree_goes(board):
+    job_id, path = settled(board)
+    nested = path / "nested"
+    nested.mkdir()
+    git(nested, "init", "-b", "main")
+    (nested / "work.txt").write_text("local\n", encoding="utf-8")
+    git(nested, "add", "work.txt")
+    git(nested, "commit", "-m", "local commit")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    job = board.get(job_id)
+    assert job.workspace_state == "removed (saved uncommitted work)" and not path.exists()
+    with tarfile.open(board.jobs.folder(job) / "outputs" / "untracked.tar") as tar:
+        names = tar.getnames()
+    assert "nested/work.txt" in names and any(n.startswith("nested/.git/") for n in names)

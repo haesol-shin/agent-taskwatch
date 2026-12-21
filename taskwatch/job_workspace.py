@@ -2,7 +2,8 @@
 
 Every git command runs in the job environment, never prompts, and never uses `--force`.
 Worktrees with uncommitted or untracked files or an output that cannot be saved are kept;
-other ignored files do not block removal. Unintegrated branches are kept. Nothing here
+other ignored files do not block removal. Unintegrated branches are kept. `deep_settle` is
+the exception for an old job: it saves uncommitted work as a patch first. Nothing here
 deletes the job folder, records, reviews or logs.
 """
 
@@ -14,17 +15,20 @@ import re
 import shutil
 import signal
 import subprocess
+import tarfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from .job_cleanup import remove_tree, tree_size
 from .jobs import JobConfig, Jobs, JobState, follow_links, origin_identity
 
 FETCH_TIMEOUT = 5.0
 LOCAL_TIMEOUT = 30.0
 FALLBACK_BRANCH = "main"
 SETUP_TIMEOUT = 1800.0  # per setup step
+SAVE_TIMEOUT = 600.0  # writing the patch of uncommitted work
 SETUP_DONE = "setup.done"
 
 
@@ -359,11 +363,117 @@ def settle(job: JobState, env: Mapping[str, str], fetched: set[str]) -> dict:
         state = _remove(job, env)
         if state != job.workspace_state:
             changes["workspace_state"] = state
-    if state == "removed" and job.branch and job.branch_state in {"kept", "integrated"}:
+    if state.startswith("removed") and job.branch and job.branch_state in {"kept", "integrated"}:
         branch_state = _delete_if_integrated(job, env, fetched)
         if branch_state != job.branch_state:
             changes["branch_state"] = branch_state
     return changes
+
+
+DIRTY = "kept: worktree has modified or untracked files"
+SAVED = "removed (saved uncommitted work)"
+
+
+def deep_settle(job: JobState, env: Mapping[str, str], folder: Path) -> tuple[dict, int]:
+    """Remove the worktree of an old job that `settle` keeps; return the changes and bytes freed.
+
+    An orphan folder is deleted. A worktree with uncommitted work gets `outputs/uncommitted.patch`
+    (`git diff --binary HEAD`) and `outputs/untracked.tar` (untracked, non-ignored files) first,
+    then goes with `git worktree remove --force`; if anything fails it stays and the reason is
+    recorded. The folder must be the job's own `worktree`, never a link or a path outside the
+    job folder.
+    """
+    if job.review != "code" or job.review_target is not None or not job.workspace:
+        return {}, 0
+    _git(job.target, env, "worktree", "prune")
+    state = job.workspace_state
+    path = Path(job.workspace)
+    if state not in {"kept: orphan", DIRTY} or not _inside(folder, path):
+        return {}, 0
+    size = tree_size(path)
+    if state == "kept: orphan":
+        remove_tree(path)
+        if path.exists():
+            return {}, 0
+        return {"workspace_state": "removed (orphan folder)"}, size
+    problem = _save_uncommitted(job, path, folder / "outputs", env)
+    if not problem:
+        proc = _git(job.target, env, "worktree", "remove", "--force", os.fspath(path))
+        problem = _reason(proc.stderr) if proc.returncode != 0 else ""
+    _git(job.target, env, "worktree", "prune")
+    if problem:
+        return {"workspace_state": f"kept: {problem}"}, 0
+    return {"workspace_state": SAVED}, size
+
+
+def _inside(folder: Path, path: Path) -> bool:
+    """Whether path is a real folder below the job folder, not a link and not the folder itself."""
+    return (
+        not path.is_symlink()
+        and path.is_dir()
+        and path.resolve().is_relative_to(folder.resolve())
+        and path.resolve() != folder.resolve()
+    )
+
+
+def _save_uncommitted(job: JobState, path: Path, outputs: Path, env: Mapping[str, str]) -> str:
+    """Write the patch and the tar of untracked files; '' when both are on disk."""
+    problem = _copy_outputs(job, path, env)
+    if problem:
+        return problem
+    try:
+        outputs.mkdir(exist_ok=True)
+        names = _git_bytes(path, env, "ls-files", "--others", "--exclude-standard", "-z")
+        if isinstance(names, str):
+            return f"could not list untracked files: {names}"
+        problem = _git_file(path, env, outputs / "uncommitted.patch", "diff", "--binary", "HEAD")
+        if problem:
+            return f"could not save uncommitted.patch: {problem}"
+        part = outputs / "untracked.tar.part"
+        with tarfile.open(part, "w") as tar:
+            for name in filter(None, names.decode("utf-8", "surrogateescape").split("\0")):
+                tar.add(path / name, arcname=name, recursive=name.endswith("/"))
+        os.replace(part, outputs / "untracked.tar")
+    except (OSError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        return f"could not save uncommitted work: {exc}"
+    return ""
+
+
+def _git_bytes(repo: Path, env: Mapping[str, str], *args: str) -> bytes | str:
+    """Git's raw stdout, or the reason it failed."""
+    proc = subprocess.run(
+        ["git", "-C", os.fspath(repo), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env={**env, "GIT_TERMINAL_PROMPT": "0"},
+        timeout=LOCAL_TIMEOUT,
+        check=False,
+    )
+    return proc.stdout if proc.returncode == 0 else _reason(proc.stderr.decode(errors="replace"))
+
+
+def _git_file(repo: Path, env: Mapping[str, str], dest: Path, *args: str) -> str:
+    """Write git's stdout to dest, only whole; '' on success, else the reason."""
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with part.open("wb") as out:
+            proc = subprocess.run(
+                ["git", "-C", os.fspath(repo), *args],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.PIPE,
+                env={**env, "GIT_TERMINAL_PROMPT": "0"},
+                timeout=SAVE_TIMEOUT,
+                check=False,
+            )
+        if proc.returncode != 0:
+            return _reason(proc.stderr.decode(errors="replace"))
+        os.replace(part, dest)
+        return ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def _remove(job: JobState, env: Mapping[str, str]) -> str:
@@ -380,7 +490,7 @@ def _remove(job: JobState, env: Mapping[str, str]) -> str:
     if status.returncode != 0:
         return f"kept: {_reason(status.stderr)}"
     if status.stdout:
-        return "kept: worktree has modified or untracked files"
+        return DIRTY
     problem = _copy_outputs(job, path, env)
     if problem:
         return f"kept: {problem}"

@@ -14,12 +14,18 @@ import sys
 import tempfile
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .job_cleanup import PRIVATE_TMP, remove_private_tmp, remove_review_tool_caches
+from .job_cleanup import (
+    PRIVATE_TMP,
+    remove_build_folders,
+    remove_private_tmp,
+    remove_review_tool_caches,
+)
 from .job_delivery import deliver_job, notify_wait
 from .job_env import job_environment
-from .job_workspace import WorkspaceError, repository_key, settle
+from .job_workspace import WorkspaceError, deep_settle, repository_key, settle
 from .jobs import MAX_RECOVERIES, JobState, Lineage, follow_links, progress_fingerprint
 
 SLOT_STAGES = frozenset({"work", "check", "review", "fix", "land"})
@@ -280,7 +286,8 @@ class _Scan:
         """Remove a finished job's clean worktree and its integrated branch; keep the rest.
 
         Only `done` and `cancelled` qualify: at `deliver_pending` the result is still unsent.
-        A job whose unit is not yet confirmed dead may still use the folder.
+        A job whose unit is not yet confirmed dead may still use the folder. Once the job ended
+        more than `cleanup_days` ago, `_deep_clean` removes what can be rebuilt.
         """
         if job.stage not in {"done", "cancelled"} or job.unit:
             return
@@ -290,7 +297,31 @@ class _Scan:
         except (OSError, subprocess.SubprocessError):
             return  # Retried by the next scan; one repository must not stop the others.
         if changes:
-            self._save(replace(job, **changes))
+            job = replace(job, **changes)
+            self._save(job)
+        if not job.deep_cleanup and self.now - _ended_at(job) > self.config.cleanup_days * 86400:
+            self._deep_clean(job)
+
+    def _deep_clean(self, job: JobState) -> None:
+        """Remove build folders, review worktree copies and a kept worktree of an old job.
+
+        The marker is recorded once nothing is kept for want of this step; a worktree whose
+        uncommitted work could not be saved stays and the next scan tries again.
+        """
+        folder = self.jobs.folder(job)
+        freed = remove_build_folders(folder)
+        try:
+            changes, more = deep_settle(job, job_environment(self.config.env), folder)
+        except (OSError, subprocess.SubprocessError):
+            return
+        job = replace(job, **changes)
+        if job.workspace_state.startswith("kept"):
+            if changes:
+                self._save(job)
+            return
+        date = datetime.fromtimestamp(self.now, timezone.utc).strftime("%Y-%m-%d")
+        marker = f"{date} freed {freed + more} bytes"
+        self._save(replace(job, deep_cleanup=marker))
 
     def _confirm_dead(self, job: JobState) -> bool:
         """True when the job's whole old service is dead; never assumed, even after a reboot."""
@@ -592,6 +623,15 @@ def _suspected_at(job: JobState) -> float:
         if event.get("kind") == "stall_suspected":
             return float(event.get("at", 0.0))
     return 0.0
+
+
+def _ended_at(job: JobState) -> float:
+    """When the job ended: `ended_at`, else its latest event; infinity when neither is known,
+    so a job without a time is never old."""
+    if job.ended_at > 0:
+        return job.ended_at
+    times = [float(event["at"]) for event in job.events if event.get("at")]
+    return max(times, default=float("inf"))
 
 
 def _shared_target(job: JobState) -> bool:
