@@ -59,6 +59,7 @@ def write_shims(
     directory.mkdir(exist_ok=True)
     prefix = [
         sys.executable,
+        "-P",  # the shim runs in the worktree, whose own `taskwatch` folder must not load
         "-m",
         "taskwatch.heavy",
         str(root),

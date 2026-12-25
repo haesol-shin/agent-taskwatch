@@ -11,6 +11,7 @@ import pytest
 
 from taskwatch import heavy, job_runner
 from taskwatch.jobs import load_job_config
+from tests.git_fixture import add_hijacking_package
 from tests.test_job_runner import Env, _hold_slot, _kill
 from tests.test_jobs import host_config
 
@@ -275,3 +276,20 @@ def test_running_wrapper_refreshes_evidence_and_stops_the_child(slot_job, stop):
                         os.kill(int(pid_file.read_text()), signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+
+def test_a_shim_does_not_import_the_package_of_the_worktree(slot_job, tmp_path):
+    _, ctx, _ = slot_job
+    marker = tmp_path / "marker"
+    add_hijacking_package(tmp_path / "hijack", marker)
+    # A version query needs no slot, so host load cannot delay it.
+    proc = subprocess.run(
+        [ctx.folder / "shims" / "vitest", "--version"],
+        cwd=tmp_path / "hijack",
+        env=ctx.env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert not marker.exists()
+    assert proc.returncode == 7, proc.stderr

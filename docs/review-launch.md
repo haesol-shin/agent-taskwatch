@@ -40,12 +40,14 @@ Set the review step's command in `jobs-config.json`:
 
 ```json
 "review_command": [
-  "python3", "-m", "taskwatch.reviewer_launch",
+  "python3", "-P", "-m", "taskwatch.reviewer_launch",
   "--omp", "/usr/local/bin/omp",
   "--agent", "/srv/example/reviewer.md",
   "--guidelines", "{guidelines}", "--review", "{review}"
 ]
 ```
+
+The review runs in the worktree, so keep `-P`: without it Python would first import a `taskwatch` folder of the result under review.
 
 `{guidelines}` is the review folder of the job's own copy of the documents, taken when the job first ran, so the basis of the review cannot change under a job. The copy keeps the installed shape and holds the documents the guides link, so a link such as `../checks.md` resolves inside the job folder; a copy whose guide link names no file stops the job before the review starts and returns that review's reservation. A new job reads the current files. The runner adds `--mode rpc --no-ui`. The message it sends holds the intent, the spec, the target, the round, and `docs/launch/taskwatch.md`.
 

@@ -23,7 +23,7 @@ from taskwatch.job_runner import run_job
 from taskwatch.job_scan import scan_jobs
 from taskwatch.jobs import JobConfig, Jobs, JobState
 from taskwatch.rate_limit import RateLimit
-from tests.git_fixture import make_repo
+from tests.git_fixture import add_hijacking_package, make_repo
 from tests.spec_fixture import VALID_SPEC
 from tests.test_jobs import host_config
 from tests.verdicts import CODE_PASS
@@ -859,6 +859,25 @@ def test_a_reply_without_reviewer_is_accepted_and_the_runner_names_it(env):
     record = env.get().reviews[-1]
     assert record["ok"] and record["reviewer"] == Path(sys.executable).name
     assert len(env.prompts()) == 1
+
+
+def test_the_reviewer_name_is_the_module_when_python_skips_the_current_folder(env):
+    env.config = replace(
+        env.config, review_command=("python3", "-P", "-m", "taskwatch.reviewer_launch")
+    )
+    env.put("review")
+    assert job_runner._reviewer_name(_slot_ctx(env, 1)) == "taskwatch.reviewer_launch"
+
+
+def test_a_guided_command_does_not_import_the_package_of_the_worktree(env, tmp_path):
+    marker = tmp_path / "marker"
+    add_hijacking_package(tmp_path / "hijack", marker)
+    command = job_runner._cli_command(_slot_ctx(env, 1), "show")
+    proc = subprocess.run(
+        shlex.split(command), cwd=tmp_path / "hijack", capture_output=True, text=True, check=False
+    )
+    assert not marker.exists()
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_result_changed_during_review_rejects_pass_and_returns_through_check(env):

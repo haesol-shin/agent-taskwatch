@@ -44,7 +44,7 @@ Optionally add `"review_command": ["executor", "--role", "reviewer"]` to run ind
 In `review_command` (and only there), an argument that is exactly `{guidelines}` becomes the review folder of the job's own copy of the shipped documents, and exactly `{review}` becomes the job's `review` value. The copy keeps the installed shape and holds the shipped documents the guides link, so a relative link such as `../checks.md` resolves inside the job folder; a copy with a link that names no file stops the job before a review starts and returns that review's reservation. That lets the review command be the [reviewer launcher](review-launch.md), which reads the agent definition and those guidelines when the review starts:
 
 ```json
-"review_command": ["python3", "-m", "taskwatch.reviewer_launch", "--agent", "/srv/example/reviewer.md",
+"review_command": ["python3", "-P", "-m", "taskwatch.reviewer_launch", "--agent", "/srv/example/reviewer.md",
                    "--guidelines", "{guidelines}", "--review", "{review}"]
 ```
 

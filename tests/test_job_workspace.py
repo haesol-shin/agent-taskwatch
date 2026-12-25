@@ -14,7 +14,7 @@ from taskwatch import job_runner, job_scan, job_workspace
 from taskwatch.job_cli import main as cli_main
 from taskwatch.job_env import job_environment
 from taskwatch.jobs import JobConfig, Jobs, JobState, _digest, load_job_config
-from tests.git_fixture import git, make_repo
+from tests.git_fixture import add_submodule_with_program, git, make_repo
 from tests.spec_fixture import VALID_SPEC
 from tests.test_job_scan import Board
 
@@ -1027,3 +1027,27 @@ def test_a_nested_git_repository_is_saved_whole_before_the_worktree_goes(board):
     with tarfile.open(board.jobs.folder(job) / "outputs" / "untracked.tar") as tar:
         names = tar.getnames()
     assert "nested/work.txt" in names and any(n.startswith("nested/.git/") for n in names)
+
+
+def test_cleanup_runs_no_program_of_a_submodule_and_keeps_its_work(board, tmp_path):
+    job_id, path = settled(board)
+    marker = tmp_path / "marker"
+    sub = add_submodule_with_program(path, marker)
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    assert not marker.exists()
+    assert (sub / "lib.txt").read_text(encoding="utf-8") == "LIB\n"
+    assert "submodules" in board.get(job_id).workspace_state
+
+
+def test_saving_uncommitted_work_runs_no_program_of_a_submodule(board, tmp_path):
+    job_id, path = settled(board)
+    marker = tmp_path / "marker"
+    add_submodule_with_program(path, marker)
+    (path / "out.txt").write_text("changed\n", encoding="utf-8")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    job = board.get(job_id)
+    assert not marker.exists()
+    assert job.workspace_state == "removed (saved uncommitted work)"
+    assert b"changed" in (board.jobs.folder(job) / "outputs" / "uncommitted.patch").read_bytes()

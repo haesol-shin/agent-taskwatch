@@ -75,6 +75,10 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 - The installed docs now ship every file their relative links name, so a review reads its rules and their referenced checks, configuration and examples instead of a missing path ([review guide](docs/review/README.md)).
 - The job copy of the review documents keeps the installed shape and holds the shipped documents the guides link, the review basis covers every copied document under its path in the copy, and a copy whose link names no file stops the job before the review and returns that review's reservation; CI rejects the same defect in the installed tree ([review guide](docs/review/README.md)).
 
+### Security
+- Checking, saving, cleaning up and landing a worktree no longer run programs that a submodule's own Git config names. A populated submodule now counts as an uncommitted change, even when it is clean.
+- Heavy command shims and the `taskwatch` commands given to an agent no longer import a `taskwatch` package from the worktree they run in. A host whose `review_command` runs `python3 -m taskwatch.reviewer_launch` should add `-P` before `-m` ([example](docs/review-launch.md#through-taskwatch)).
+
 ### Added
 - `cancel <job> --reason <text> [--superseded-by <job> | --landed-as <sha>]` records a link in the `cancel` event, so a successor follows a resubmitted or hand-landed predecessor with no cancel and no resubmit, in the scan, the worker message, the work folder base and `needs`; a cancel without a link still blocks as before ([chains](docs/configuration.md#chains-and-gates), [command](docs/commands.md#cancel-wait-approve-and-resume)).
 - `taskwatch amend <job> <file> --reason <text>` applies a changed plan to an unfinished job without a new id: `spec`, `intent`, `prompt`, `inputs` and, before the first launch, `predecessors` get versioned copies and one `amend` event, the step in flight is stopped and goes back to the stage the change needs, and review counts are never reset or extended ([amend](docs/configuration.md#amend), [command](docs/commands.md#amend)).

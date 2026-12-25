@@ -28,7 +28,7 @@ from taskwatch.job_cli import main as cli_main
 from taskwatch.job_runner import Ctx, run_job
 from taskwatch.job_scan import scan_jobs
 from taskwatch.jobs import Jobs, JobState, load_job_config
-from tests.git_fixture import git, make_repo
+from tests.git_fixture import add_submodule_with_program, git, make_repo
 from tests.test_job_delivery import Sender
 from tests.test_job_runner import FAKE, GOOD_FILES, RECORDS, Env
 from tests.test_public_text import code_payload
@@ -1484,6 +1484,28 @@ def test_the_update_check_reuses_the_job_worktrees_ignored_dependencies(make):
         assert tx.check_updated_tree(head, head, tree)["exit_code"] == 0
     assert (lab.tree / "deps" / "value.txt").read_text(encoding="utf-8") == "ready\n"
     assert not (lab.folder() / "base-update-tree").exists()
+
+
+@pytest.mark.parametrize("step", ["link_dependencies", "finish_replay"])
+def test_landing_runs_no_program_of_a_submodule_in_the_worktree(make, tmp_path, step):
+    lab = make(window=30)
+    lab.prepare(extra={".gitignore": "deps/\n"})
+    marker = tmp_path / "marker"
+    add_submodule_with_program(lab.tree, marker)
+    (lab.tree / "deps").mkdir()
+    (lab.tree / "deps" / "value.txt").touch()
+    job = lab.put("land")
+    ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+    with (lab.repo / ".git" / "HEAD").open() as lock:
+        tx = job_land.Transaction(ctx, lock.fileno())
+        if step == "link_dependencies":
+            tx.link_dependencies(tmp_path / "detached")
+            assert (tmp_path / "detached" / "deps").is_symlink()
+        else:
+            tx.state["replay"] = {"from": "", "commit": "", "base": job.base}
+            with pytest.raises(job_land.LandStop, match="changed during stack replay"):
+                tx.finish_replay()
+    assert not marker.exists()
 
 
 def test_base_update_can_be_turned_off(make):

@@ -426,7 +426,9 @@ def _save_uncommitted(job: JobState, path: Path, outputs: Path, env: Mapping[str
         names = _git_bytes(path, env, "ls-files", "--others", "--exclude-standard", "-z")
         if isinstance(names, str):
             return f"could not list untracked files: {names}"
-        problem = _git_file(path, env, outputs / "uncommitted.patch", "diff", "--binary", "HEAD")
+        # Git must not look inside a submodule, whose config can name programs to run.
+        diff = ("diff", "--binary", "--ignore-submodules=dirty", "HEAD")
+        problem = _git_file(path, env, outputs / "uncommitted.patch", *diff)
         if problem:
             return f"could not save uncommitted.patch: {problem}"
         part = outputs / "untracked.tar.part"
@@ -486,7 +488,11 @@ def _remove(job: JobState, env: Mapping[str, str]) -> str:
         return f"kept: {_reason(listing.stderr)}"
     if not _listed(listing.stdout, path):
         return "kept: orphan"
-    status = _git(path, env, "status", "--porcelain", "--untracked-files=all")
+    # Git must not look inside a submodule, whose config can name programs to run. `worktree
+    # remove` below refuses a worktree that has one, so work in it is not lost.
+    status = _git(
+        path, env, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"
+    )
     if status.returncode != 0:
         return f"kept: {_reason(status.stderr)}"
     if status.stdout:

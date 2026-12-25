@@ -1228,8 +1228,10 @@ class Transaction:
         goes away with the tree, so running the check here keeps the smallest surface.
         """
         workspace = Path(self.ctx.job.workspace)
+        # Git must not look inside a submodule, whose config can name programs to run.
+        status = ("status", "--porcelain", "--ignore-submodules=dirty")
         listing = self.command(
-            ["git", "-C", str(workspace), "status", "--porcelain", "--ignored=traditional", "-z"]
+            ["git", "-C", str(workspace), *status, "--ignored=traditional", "-z"]
         )
         for entry in listing.split("\0"):
             if not entry.startswith("!! "):
@@ -1602,8 +1604,10 @@ class Transaction:
         replay = self.state["replay"]
         job = self.current()
         head = self.git("-C", job.workspace, "rev-parse", "HEAD")
+        # Git must not look inside a submodule, whose config can name programs to run.
+        status = ("status", "--porcelain", "--ignore-submodules=dirty")
         if (
-            self.git("-C", job.workspace, "status", "--porcelain")
+            self.git("-C", job.workspace, *status)
             or head not in {replay["from"], replay["commit"]}
             or job.base != replay["base"]
         ):
