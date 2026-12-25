@@ -182,6 +182,17 @@ def snapshot():
     return snap
 
 
+def is_base(sha):
+    # Neither a publication head nor a merged commit: what a pull request was opened on.
+    pulls = state["pulls"].values()
+    return all(sha not in (p["head_sha"], p["merge_sha"]) for p in pulls)
+
+
+def at(sha):
+    empty = {"runs": [], "checks": [], "statuses": []}
+    return state.get("base_ci", empty) if is_base(sha) else snapshot()
+
+
 def fill(value, sha):
     number = next((p["number"] for p in state["pulls"].values() if p["head_sha"] == sha), 1)
     text = json.dumps(value).replace('"@H@"', json.dumps(sha)).replace('"@N@"', str(number))
@@ -243,12 +254,21 @@ def api():
         pages([[row(p) for p in state["pulls"].values() if "sample:" + p["head_ref"] == head]])
     elif path.startswith(base + "/pulls/"):
         emit(row(state["pulls"][path.rsplit("/", 1)[1]]))
+    elif path == base + "/actions/workflows":
+        found = state.get("workflows", [{"id": 1, "name": "CI", "state": "active"}])
+        pages([{"total_count": len(found), "workflows": found}])
     elif path.startswith(base + "/commits/") and path.endswith("/check-runs"):
-        pages([{"check_runs": fill(snapshot()["checks"], path.split("/")[4])}])
+        sha = path.split("/")[4]
+        pages([{"check_runs": fill(at(sha)["checks"], sha)}])
     elif path.startswith(base + "/commits/") and path.endswith("/statuses"):
-        pages([fill(snapshot()["statuses"], path.split("/")[4])])
+        sha = path.split("/")[4]
+        pages([fill(at(sha)["statuses"], sha)])
     elif path == base + "/actions/runs":
-        listing_of_runs(query["head_sha"][0])
+        sha = query["head_sha"][0]
+        if is_base(sha):
+            pages([{"workflow_runs": fill(at(sha)["runs"], sha)}])
+        else:
+            listing_of_runs(sha)
     elif path.endswith("/jobs"):
         sha = next(iter(state["pulls"].values()))["head_sha"]
         run_id = path.split("/")[-2]
@@ -4942,3 +4962,193 @@ def test_a_busy_repository_lock_returns_the_landing_to_the_queue(make):
     queued = lab.get()
     assert (queued.stage, queued.wait_reason, queued.error) == ("land", "", "")
     assert queued.ended_at > 0 and queued.retry_not_before > time.time()
+
+
+# --- CI verdicts that are not failures -------------------------------------------------------
+
+
+RUNNING = run_row(status="in_progress", conclusion=None)
+GATE = check_row()
+NO_CI = ci()
+
+
+def test_land_ci_verdict_merges_and_installs_a_repository_without_ci(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    lab.edit(ci=[NO_CI], workflows=[])
+    lab.finish()
+    state = lab.land()
+    assert state["ci_green"]["outcome"]["checks"] == []
+    assert state["post_merge_ci"]["status"] == "none"
+    assert lab.writes() == ["pr create", "pr merge"] and len(lab.hook_calls()) == 1
+
+
+def test_land_ci_verdict_never_merges_on_an_unreadable_workflow_list(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    lab.edit(ci=[NO_CI], workflows=[], errors=["actions/workflows"])
+    lab.park("land_interrupted")
+    assert lab.writes() == ["pr create"] and lab.hook_calls() == []
+
+
+def test_land_ci_verdict_waits_for_a_gate_behind_a_running_run(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    waiting = ci([RUNNING])
+    green = ci([run_row(), push_run()], checks=[GATE])
+    merged_waiting = ci([push_run(status="in_progress", conclusion=None)])
+    lab.edit(rules=REQUIRED_UNIT, ci=[waiting, waiting, green, green, merged_waiting, green])
+    lab.finish()
+    assert lab.land()["post_merge_ci"]["status"] == "success"
+    assert lab.writes() == ["pr create", "pr merge"] and len(lab.hook_calls()) == 1
+
+
+def test_land_ci_verdict_stops_before_the_merge_without_a_gate(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    lab.edit(rules=REQUIRED_UNIT, ci=[ci([run_row()])])
+    job = lab.park("land_ci_failed")
+    assert "did not register" in job.error
+    assert lab.writes() == ["pr create"]
+
+
+def test_land_ci_verdict_stops_before_the_install_without_a_gate(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    green = ci([run_row()], checks=[GATE])
+    lab.edit(rules=REQUIRED_UNIT, ci=[green, green, ci([push_run()])])
+    job = lab.park("land_post_merge_failed")
+    assert "required check unit did not register" in job.error
+    assert lab.writes() == ["pr create", "pr merge"] and lab.hook_calls() == []
+
+
+def test_land_ci_verdict_merges_a_run_registered_after_100_seconds(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    # Reads at 0, 20, 40, 60 and 80 seconds see nothing.
+    lab.edit(ci=[NO_CI] * 5 + GREEN)
+    lab.finish()
+    assert lab.writes() == ["pr create", "pr merge"]
+
+
+def test_land_ci_verdict_rereads_a_none_before_the_merge(make):
+    lab = make(window=600, warp=True, ci_fix_max=0)
+    lab.accept()
+    failure = {"id": 61, "context": "external", "state": "failure"}
+    # Reads at 0 to 120 seconds prove no CI; the read before the merge sees the failure.
+    lab.edit(ci=[NO_CI] * 7 + [ci(statuses=[failure])], workflows=[])
+    lab.park("land_ci_failed")
+    assert lab.land()["ci_green"]["outcome"]["checks"] == []
+    assert lab.writes() == ["pr create"]
+
+
+# --- a required check that is not registered after the merge ---------------------------------
+
+
+# The pull request head is green with its gate, then the merged commit has no push run.
+HEAD_GREEN = ci([run_row()], checks=[GATE])
+NO_PUSH = ci([run_row()])
+BASE_WITH_GATE = ci(checks=[GATE])
+
+
+def test_post_merge_required_waits_for_a_late_push_run_and_installs(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    late = ci([run_row(), push_run()], checks=[GATE])
+    script = [HEAD_GREEN, HEAD_GREEN, NO_PUSH, NO_PUSH, NO_PUSH, late]
+    lab.edit(rules=REQUIRED_UNIT, base_ci=BASE_WITH_GATE, ci=script)
+    lab.finish()
+    assert lab.land()["post_merge_ci"]["status"] == "success"
+    assert len(lab.hook_calls()) == 1
+
+
+@pytest.mark.parametrize(
+    "base_ci",
+    [BASE_WITH_GATE, ci([push_run(status="in_progress", conclusion=None)])],
+    ids=["gate-on-base", "unfinished-base-push"],
+)
+def test_post_merge_required_never_installs_without_the_push_run(make, base_ci):
+    lab = make(window=60, warp=True)
+    lab.accept()
+    lab.edit(rules=REQUIRED_UNIT, base_ci=base_ci, ci=[HEAD_GREEN, HEAD_GREEN, NO_PUSH])
+    job = lab.park("land_post_merge_failed")
+    assert "required check unit did not register" in job.error
+    assert lab.hook_calls() == []
+    # The base run that finishes without the check does not release a resumed window.
+    lab.edit(base_ci=ci())
+    lab.resume()
+    lab.park("land_post_merge_failed")
+    assert lab.hook_calls() == []
+
+
+FAILED_GATE = ci([run_row()], checks=[check_row(conclusion="failure")])
+PENDING_GATE = ci([run_row()], statuses=[{"id": 61, "context": "unit", "state": "pending"}])
+
+
+@pytest.mark.parametrize(
+    "merged",
+    [
+        [NO_PUSH, NO_PUSH, NO_PUSH, FAILED_GATE],
+        [NO_PUSH, NO_PUSH, NO_PUSH, PENDING_GATE],
+        [NO_PUSH, NO_PUSH, NO_PUSH, HEAD_GREEN],
+        [FAILED_GATE],
+        [PENDING_GATE],
+    ],
+    ids=["late-failure", "late-pending", "late-success", "failure", "pending"],
+)
+def test_post_merge_required_reported_without_a_push_run_never_installs(make, merged):
+    lab = make(window=60, warp=True)
+    lab.accept()
+    script = [HEAD_GREEN, HEAD_GREEN, *merged]
+    lab.edit(rules=REQUIRED_UNIT, base_ci=BASE_WITH_GATE, ci=script)
+    job = lab.park("land_post_merge_failed")
+    assert "registered no push run" in job.error and "unit" in job.error
+    assert lab.hook_calls() == []
+
+
+def test_post_merge_required_of_pull_requests_only_records_none_and_installs(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    lab.edit(rules=REQUIRED_UNIT, ci=[HEAD_GREEN, HEAD_GREEN, NO_PUSH])
+    lab.finish()
+    assert lab.land()["post_merge_ci"]["status"] == "none"
+    assert len(lab.hook_calls()) == 1
+
+
+def test_post_merge_required_does_not_install_when_the_base_is_unreadable(make):
+    lab = make(window=600, warp=True)
+    lab.accept()
+    base = git(lab.bare, "rev-parse", "refs/heads/main")
+    errors = [f"commits/{base}/statuses"]
+    lab.edit(rules=REQUIRED_UNIT, errors=errors, ci=[HEAD_GREEN, HEAD_GREEN, NO_PUSH])
+    lab.park("land_interrupted")
+    assert lab.writes() == ["pr create", "pr merge"] and lab.hook_calls() == []
+
+
+def test_post_merge_required_with_install_disabled_is_unchanged(make):
+    lab = make(window=600, warp=True, install=None)
+    lab.accept()
+    script = [HEAD_GREEN, HEAD_GREEN, NO_PUSH]
+    lab.edit(rules=REQUIRED_UNIT, base_ci=BASE_WITH_GATE, ci=script)
+    lab.finish()
+    assert lab.land()["verified"]["post_merge_ci"] == "none"
+
+
+# --- published commit text -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("end", ["\n\n\n", "\n", ""], ids=["blank-lines", "newline", "none"])
+def test_trailing_blank_lines_of_the_commit_body_are_dropped(end):
+    assert job_text.squash_message("feat: x", "- a\n- b" + end) == "feat: x\n\n- a\n- b\n"
+
+
+def test_trailing_blank_lines_never_reach_a_base_update_commit(make):
+    lab = make()
+    lab.accept(commit="- Preserve the complete result\n\n\n")
+    lab.advance_remote()
+    lab.finish()
+    head = lab.land()["H"]
+    raw = subprocess.run(
+        ["git", "cat-file", "commit", head], cwd=lab.repo, capture_output=True, check=True
+    ).stdout
+    assert raw.endswith(b"- Preserve the complete result\n")

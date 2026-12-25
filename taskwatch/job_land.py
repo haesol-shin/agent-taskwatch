@@ -139,6 +139,10 @@ def green_changed(saved, current):
     return bool(set(saved["checks"]) - set(current["checks"]))
 
 
+# How long a publication head may take to register its CI before a gap, or the proven lack of
+# any CI, is accepted as the answer.
+REGISTRATION_GRACE = 120
+
 # How long a merged commit may take to register its default-branch push workflows.
 POST_MERGE_GRACE = 15
 
@@ -1891,7 +1895,7 @@ class Transaction:
 
     def green(self, evidence, apps, message):
         """A saved green identity covers only the app selection that observed it."""
-        if evidence.state != "success":
+        if evidence.state not in {"success", "none"}:
             fixable = any(e.conclusion == "failure" for e in evidence.evidence)
             raise LandStop("land_ci_failed", message, fixable=fixable)
         current = green_outcome(evidence)
@@ -1956,7 +1960,9 @@ class Transaction:
                 failed_reads = 0
             if time.time() >= self.state["ci_deadline"]:
                 raise LandStop("land_ci_failed", "CI observation deadline expired during query")
-            if evidence.state == "success":
+            if self.await_registration(evidence):
+                continue
+            if evidence.state in {"success", "none"}:
                 self.green(evidence, apps, "CI became green under a new selection")
                 bot = self.state.get("bot", {})
                 if bots and bot.get("apps") and bot.get("head") != self.state["H"]:
@@ -1969,15 +1975,24 @@ class Transaction:
                         }
                     )
                 return
-            if evidence.state == "missing":
-                remaining = self.state["ci_started_at"] + 15 - time.time()
-                if remaining <= 0:
-                    raise LandStop("land_ci_failed", "CI did not register within grace")
-                self.wait(min(remaining, self.state["ci_deadline"] - time.time()))
-                continue
             if evidence.state == "failed":
                 failed_reads = self.answer_failure(evidence, failed_reads)
             self.wait(min(20, max(0, self.state["ci_deadline"] - time.time())))
+
+    def await_registration(self, evidence):
+        """Give a gap, or a proven lack of CI, the registration grace; True to read again.
+
+        After the grace a gap stops the landing and `none` stands.
+        """
+        if evidence.state not in {"missing", "none"}:
+            return False
+        remaining = self.state["ci_started_at"] + REGISTRATION_GRACE - time.time()
+        if remaining > 0:
+            self.wait(min(20, remaining, max(0, self.state["ci_deadline"] - time.time())))
+            return True
+        if evidence.state == "missing":
+            raise LandStop("land_ci_failed", "CI did not register within grace")
+        return False
 
     def answer_failure(self, evidence, failed_reads):
         """Rerun a failed round, or poll again when the screening read of its jobs failed."""
@@ -2263,9 +2278,12 @@ class Transaction:
 
         Only a default-branch push run for S proves the merged work was built. Absence means
         no push workflow only when the observation at the end of the registration grace still
-        has no run, so a run that registers inside the grace is judged, never skipped. With
-        install disabled nothing is protected and the merge cannot be undone, so the result
-        (`success`, `none`, `failed`, `unfinished`) is recorded and landing goes on.
+        has no run, so a run that registers inside the grace is judged, never skipped. Before an
+        install, a commit that owes a push run is waited for until the deadline, then stops the
+        landing: it has a required check that has not passed, or misses one that the base shows
+        push CI owes. With install disabled nothing is protected and the merge cannot be undone,
+        so the result (`success`, `none`, `failed`, `unfinished`) is recorded and landing goes
+        on.
         """
         saved = self.state.get("post_merge_ci", {})
         blocking = self.state["install"]["status"] != "disabled"
@@ -2279,7 +2297,10 @@ class Transaction:
             and entry > saved.get("entry", entry)
         ):
             now = time.time()
+            # A later window never forgets that this commit owes a push run.
+            owed = {"push_expected": True} if saved.get("push_expected") else {}
             saved = {
+                **owed,
                 "status": "observing",
                 "sha": sha,
                 "bots": list(apps),
@@ -2291,7 +2312,7 @@ class Transaction:
         failed_reads = 0
         while True:
             try:
-                evidence = self.api.inspect_merged_ci(self.repo, sha, exclude_apps=apps)
+                evidence, settled, saved = self.observe_merged_ci(saved, apps, blocking)
             except forge.ForgeError as exc:
                 failed_reads = self.failed_read(failed_reads, exc)
                 if time.time() >= saved["deadline"]:
@@ -2300,15 +2321,17 @@ class Transaction:
                 continue
             failed_reads = 0
             saved = {**saved, "evidence": [asdict(e) for e in evidence.evidence]}
-            if not any(e.kind == "run" for e in evidence.evidence):
-                end = min(saved["started_at"] + POST_MERGE_GRACE, saved["deadline"])
-                if time.time() < end:
-                    # Re-observe at the grace end; a run registered inside it must be judged.
-                    self.wait(end - time.time())
-                    continue
-                self.save(post_merge_ci={**saved, "status": "none"}, phase="post_merge_ci")
-                return
             problems = post_merge_problems(saved["evidence"])
+            if not any(e.kind == "run" for e in evidence.evidence):
+                if not settled:
+                    # Re-observe at the grace end; a run registered inside it must be judged.
+                    self.wait(max(0, self.merged_grace_end(saved) - time.time()))
+                elif blocking and saved.get("push_expected"):
+                    self.await_push_run(saved, problems)
+                else:
+                    self.save(post_merge_ci={**saved, "status": "none"}, phase="post_merge_ci")
+                    return
+                continue
             late = time.time() >= saved["deadline"]
             if evidence.state == "success":
                 if late and blocking:
@@ -2336,6 +2359,44 @@ class Transaction:
                 return
             self.save(post_merge_ci=saved)
             self.wait(min(20, max(0, saved["deadline"] - time.time())))
+
+    @staticmethod
+    def merged_grace_end(saved):
+        return min(saved["started_at"] + POST_MERGE_GRACE, saved["deadline"])
+
+    def observe_merged_ci(self, saved, apps, blocking):
+        """One read of the merged commit's CI, whether its grace is over, and the window record.
+
+        With the grace over and no push run, a required check reported on the commit but not
+        passed shows that the commit owes one; for a missing check the base says so. Either
+        answer is kept and not asked again. A failed read of either commit is no observation.
+        """
+        sha = self.state["S"]
+        evidence = self.api.inspect_merged_ci(self.repo, sha, exclude_apps=apps)
+        settled = time.time() >= self.merged_grace_end(saved)
+        ran = any(e.kind == "run" for e in evidence.evidence)
+        if settled and blocking and not ran and not saved.get("push_expected"):
+            required = [e for e in evidence.evidence if e.required]
+            missing = {(e.name, e.app_id) for e in required if e.kind == "missing"}
+            owed = any(e.kind != "missing" and not e.passed for e in required)
+            if not owed and missing:
+                # S's first parent is what it was merged onto, whatever main did since.
+                base = self.git("rev-parse", f"{sha}^")
+                owed = self.api.expects_push_ci(self.repo, base, missing)
+            if owed:
+                saved = {**saved, "push_expected": True}
+        return evidence, settled, saved
+
+    def await_push_run(self, saved, problems):
+        """Poll for the push run the merged commit owes; stop at the deadline without it."""
+        self.save(post_merge_ci=saved)
+        if time.time() >= saved["deadline"]:
+            raise LandStop(
+                "land_post_merge_failed",
+                f"post-merge CI for {self.state['S']} registered no push run before the "
+                f"deadline: {problems}",
+            )
+        self.wait(min(20, max(0, saved["deadline"] - time.time())))
 
     def install(self):
         hook = self.state["install"]

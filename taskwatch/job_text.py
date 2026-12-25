@@ -39,9 +39,14 @@ def blank_body(unit: Mapping) -> bool:
 
 
 def squash_message(title: str, commit: str) -> str:
-    """Title, one blank line and the body; the title alone when the body is blank."""
+    """Title, one blank line and the body; the title alone when the body is blank.
+
+    The body ends with one newline: `git commit-tree` keeps trailing blank lines, which a
+    repository's stricter commit check rejects on the published commit.
+    """
     subject = title.rstrip("\n")
-    return f"{subject}\n\n{commit}" if commit.strip() else f"{subject}\n"
+    body = commit.rstrip()
+    return f"{subject}\n\n{body}\n" if body else f"{subject}\n"
 
 
 def repeats_title(title: str, commit: str) -> bool:
