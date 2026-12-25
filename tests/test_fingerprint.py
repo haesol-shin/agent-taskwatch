@@ -12,6 +12,7 @@ from taskwatch.fingerprint import (
     git_fingerprint,
     uncommitted_changes,
 )
+from tests.git_fixture import add_submodule_with_program
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -136,6 +137,43 @@ def test_submodule_ignore_does_not_hide_dirty_files(tmp_path):
     _git(repo, "config", "submodule.dep.ignore", "all")
     (repo / "dep" / "lib.txt").write_text("changed\n", encoding="utf-8")
     assert any("dep" in line for line in uncommitted_changes(repo))
+
+
+@pytest.mark.parametrize("key", ["core.fsmonitor", "filter.probe.clean"])
+def test_submodule_config_programs_are_not_run(tmp_path, key):
+    repo = _repo(tmp_path)
+    marker = tmp_path / "marker"
+    add_submodule_with_program(repo, marker, key)
+    (repo / "folder").mkdir()
+    assert uncommitted_changes(repo) == ("?? 'sub' (populated submodule, not inspected)",)
+    assert any("sub" in line for line in uncommitted_changes(repo / "folder"))
+    assert not marker.exists()
+
+
+def test_unpopulated_submodule_is_not_a_change(tmp_path):
+    repo = _repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+    _git(repo, "commit", "-m", "add gitlink")
+    (repo / "sub").mkdir()
+    assert uncommitted_changes(repo) == ()
+
+
+def test_a_submodule_name_that_is_not_utf8_gives_a_printable_line(tmp_path):
+    repo = _repo(tmp_path)
+    sub = add_submodule_with_program(repo, tmp_path / "marker")
+    name = os.fsdecode(b"s\xff\n")
+    sub.rename(repo / name)
+    _git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"160000,{_git(repo, 'rev-parse', 'HEAD')},{name}",
+    )
+    (line,) = uncommitted_changes(repo)[:1]
+    assert "populated submodule" in line and "\n" not in line
+    line.encode("utf-8")
 
 
 def test_control_characters_cannot_share_a_path_list_fingerprint(tmp_path):

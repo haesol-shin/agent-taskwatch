@@ -9,7 +9,7 @@ import pytest
 
 from taskwatch import review_delta
 from taskwatch.job_cli import main
-from tests.git_fixture import git, make_repo
+from tests.git_fixture import add_submodule_with_program, git, make_repo
 from tests.test_public_text import UnitEnv
 from tests.verdicts import CODE_PASS
 
@@ -595,3 +595,15 @@ def test_the_round_after_a_short_review_reads_the_whole_result(short_env):
     prompt = second_round(short_env, {"uv.lock": "a 1.0.1\n"})
     assert "and a full review" in prompt and "S1:" in prompt
     assert short_env.get().reviews[-1]["rereview"]["mode"] == "full"
+
+
+def test_changed_lines_run_no_program_of_a_submodule(tmp_path):
+    repo = make_repo(tmp_path)
+    marker = tmp_path / "marker"
+    sub = add_submodule_with_program(repo, marker, "diff.external")
+    git(repo, "config", "diff.submodule", "diff")
+    git(sub, "commit", "-am", "change")
+    git(repo, "commit", "-am", "move sub")
+    ((removed, added),) = review_delta._changed_lines(repo, os.environ, "HEAD^", "HEAD", "sub")
+    assert not marker.exists()
+    assert removed[0].startswith("Subproject commit") and added[0].startswith("Subproject commit")

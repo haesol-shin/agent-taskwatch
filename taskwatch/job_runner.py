@@ -431,6 +431,7 @@ def _prepare(ctx: Ctx) -> dict[str, str]:
 def _cli_command(ctx: Ctx, *words: str) -> str:
     argv = [
         sys.executable,
+        "-P",  # the agent runs it in the worktree, whose own `taskwatch` folder must not load
         "-m",
         "taskwatch.job_cli",
         "--root",
@@ -1846,6 +1847,7 @@ def _restart_landing(ctx: Ctx) -> dict:
         ctx.workspace,
         env,
         "fetch",
+        "--no-recurse-submodules",  # a submodule's config can name programs to run
         "--no-tags",
         "origin",
         f"+refs/heads/{branch}:{ref}",
@@ -2252,8 +2254,10 @@ def _requeue(job: JobState, events: list | None = None, ran: bool = True) -> dic
 
 def _reviewer_name(ctx: Ctx) -> str:
     """Who reviewed, from the command the runner started: its program, or the module of
-    `python -m <module>`. The reply does not need to say it."""
-    argv = _command(ctx)
+    `python [-P] -m <module>`. The reply does not need to say it."""
+    argv = list(_command(ctx))
+    if argv[1:2] == ["-P"]:
+        del argv[1]
     name = argv[2] if len(argv) > 2 and argv[1] == "-m" else argv[0]
     return Path(name).name
 

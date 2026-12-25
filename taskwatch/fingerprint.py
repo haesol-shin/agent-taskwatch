@@ -31,9 +31,11 @@ def uncommitted_changes(repo: Path, env: Mapping[str, str] | None = None) -> tup
 
     A review of a SHA does not cover changes that are not in that commit.
     """
+    # To find a dirty submodule, git runs status inside it under that repository's config,
+    # which can name programs. So git does not look inside, and a populated one is a change.
     proc = subprocess.run(
         _git_cmd(
-            repo, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]
+            repo, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"]
         ),
         check=False,
         capture_output=True,
@@ -43,7 +45,18 @@ def uncommitted_changes(repo: Path, env: Mapping[str, str] | None = None) -> tup
     if proc.returncode != 0:
         detail = proc.stderr.strip() or "git status failed"
         raise FingerprintError(detail)
-    return tuple(line for line in proc.stdout.splitlines() if line.strip())
+    status = tuple(line for line in proc.stdout.splitlines() if line.strip())
+    # The repr keeps a name that is not UTF-8 printable in the messages built from this line.
+    submodules = populated_submodules(repo, env)
+    return (*(f"?? {p!r} (populated submodule, not inspected)" for p in submodules), *status)
+
+
+def populated_submodules(repo: Path, env: Mapping[str, str] | None = None) -> list[str]:
+    """The submodule entries of the index that hold a repository, relative to `repo`."""
+    # ":/" lists the whole work copy, as status does, when `repo` is a folder inside it.
+    entries = _git_ok(repo, ["ls-files", "--stage", "-z", "--", ":/"], env=env).split(b"\0")
+    paths = {os.fsdecode(e.partition(b"\t")[2]) for e in entries if e.startswith(b"160000 ")}
+    return [path for path in sorted(paths) if os.path.lexists(repo / path / ".git")]
 
 
 def head_sha(repo: Path, env: Mapping[str, str] | None = None) -> str:
