@@ -139,6 +139,13 @@ if args[:1] == ["api"]:
         paged = True
     elif path == "repos/sample/project/commits/" + state["head"] + "/statuses":
         value, paged = state["statuses"], True
+    elif path == "repos/sample/project/actions/workflows":
+        found = state.get("workflows", [{"id": 1, "name": "CI", "state": "active"}])
+        value, paged = [{"total_count": len(found), "workflows": found}], True
+    elif path == "repos/sample/project/commits/" + "e" * 40 + "/check-runs":
+        value, paged = [{"check_runs": state.get("base_checks", [])}], True
+    elif path == "repos/sample/project/commits/" + "e" * 40 + "/statuses":
+        value, paged = [state.get("base_statuses", [])], True
     elif path == "repos/sample/project/actions/runs":
         if query != {"head_sha": [state["head"]], "per_page": ["100"]}:
             fail()
@@ -1482,3 +1489,64 @@ def test_new_source_disposition_can_follow_a_verified_historic_reply(forge):
     forge.client.post_review_reply(forge.repo, 17, 1, new)
     assert forge.client.find_review_reply(forge.repo, 17, 1, new, "answer", (old,))
     assert forge.observed()["reply_posts"] == [new]
+
+
+def no_ci(forge):
+    """A repository with nothing that could report CI: the state every absence proof needs."""
+    forge.data.update(runs=[[]], checks=[[]], statuses=[[]], workflows=[])
+
+
+def test_ci_absence_is_none_when_every_proof_holds(forge):
+    no_ci(forge)
+    observed = forge.ci()
+    assert observed.state == "none" and observed.evidence == ()
+
+
+@pytest.mark.parametrize("state", ["active", "disabled_manually"])
+def test_ci_absence_is_not_proven_while_github_lists_a_workflow(forge, state):
+    no_ci(forge)
+    forge.data["workflows"] = [{"id": 1, "name": "CI", "state": state}]
+    assert forge.ci().state == "missing"
+
+
+def test_ci_absence_is_not_proven_with_a_required_check(forge):
+    no_ci(forge)
+    rule = {"required_status_checks": [{"context": "unit"}]}
+    forge.data["rules"] = [[{"type": "required_status_checks", "parameters": rule}]]
+    assert forge.ci().state == "missing"
+
+
+def test_ci_absence_is_not_proven_by_an_unreadable_workflow_list(forge):
+    no_ci(forge)
+    forge.data["errors"] = [f"{API}/actions/workflows?per_page=100"]
+    with pytest.raises(ForgeError):
+        forge.ci()
+
+
+def test_ci_absence_is_not_proven_when_the_head_adds_a_workflow(forge):
+    no_ci(forge)
+    path = forge.target / ".github" / "workflows" / "ci.yml"
+    path.parent.mkdir(parents=True)
+    path.write_text("on: push\n", encoding="utf-8")
+    git(forge.target, "add", "-A")
+    git(forge.target, "commit", "-m", "add ci")
+    forge.head = forge.data["head"] = git(forge.target, "rev-parse", "HEAD")
+    forge.data["pulls"]["17"] = pull(forge.head)
+    assert forge.ci().state == "missing"
+
+
+@pytest.mark.parametrize("kind", ["status", "check"])
+def test_ci_absence_is_not_proven_when_the_base_reported_ci(forge, kind):
+    no_ci(forge)
+    if kind == "status":
+        forge.data["base_statuses"] = [{"id": 61, "context": "external", "state": "success"}]
+    else:
+        forge.data["base_checks"] = [check(OTHER_SHA)]
+    assert forge.ci().state == "missing"
+
+
+def test_pending_outranks_a_required_check_that_has_not_registered(forge):
+    rule = {"required_status_checks": [{"context": "gate"}]}
+    forge.data["rules"] = [[{"type": "required_status_checks", "parameters": rule}]]
+    forge.data["runs"][0][0].update(status="in_progress", conclusion=None)
+    assert forge.ci().state == "pending"

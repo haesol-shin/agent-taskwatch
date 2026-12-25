@@ -109,6 +109,15 @@ class CIEvidence:
     run_id: int | None = None
     suite_id: int | None = None
 
+    @property
+    def passed(self) -> bool:
+        return (
+            self.status == "completed"
+            and self.conclusion in PASSING_CONCLUSIONS
+            # GitHub status contexts have no neutral or skipped state.
+            and (self.kind != "status" or self.conclusion == "success")
+        )
+
 
 # GitHub admits these completed conclusions for a required check; anything else blocks.
 PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -118,23 +127,23 @@ PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 class CI:
     head_sha: str
     evidence: tuple[CIEvidence, ...]
+    # Proven, not merely observed: the repository has no CI that could still report.
+    absent: bool = False
 
     @property
     def state(self) -> str:
-        if not self.evidence or any(e.kind == "missing" for e in self.evidence):
-            return "missing"
+        # Running work outranks a gap: a required gate that `needs:` other jobs registers
+        # only after they finish.
         if any(
             e.status in {"requested", "queued", "in_progress", "pending", "waiting"}
             for e in self.evidence
         ):
             return "pending"
-        if any(
-            e.status != "completed"
-            or e.conclusion not in PASSING_CONCLUSIONS
-            # GitHub status contexts have no neutral or skipped state.
-            or (e.kind == "status" and e.conclusion != "success")
-            for e in self.evidence
-        ):
+        if not self.evidence:
+            return "none" if self.absent else "missing"
+        if any(e.kind == "missing" for e in self.evidence):
+            return "missing"
+        if not all(e.passed for e in self.evidence):
             return "failed"
         # A neutral or skipped run is passing evidence, not proof that CI ran.
         return (
@@ -861,14 +870,59 @@ class GitHub:
         """Gate on CI.state after caller-owned registration grace, never on evidence count.
 
         All optional registered checks/statuses and qualifying workflows also block green.
-        Zero required contexts still needs a successful PR-associated or exact-branch push run.
+        Zero required contexts still needs a successful PR-associated or exact-branch push run,
+        unless the repository is proven to have no CI at all (state `none`).
         Workflow requiredness is derived from its suite's required check contexts.
         """
         head_sha = _sha(head_sha)
         exclude_apps = _apps(exclude_apps)
         pr = self.read_pull_request(repo, number, head_sha)
         runs = self._workflow_runs(repo, pr)
-        return CI(head_sha, self._ci_evidence(repo, head_sha, runs, exclude_apps))
+        evidence = self._ci_evidence(repo, head_sha, runs, exclude_apps)
+        absent = not evidence and self._proves_no_ci(repo, head_sha, pr.base_sha, exclude_apps)
+        return CI(head_sha, evidence, absent)
+
+    def _proves_no_ci(
+        self, repo: Repository, head_sha: str, base_sha: str, exclude_apps: tuple[str, ...]
+    ) -> bool:
+        """The absence proofs beyond empty head evidence, which already covers required checks.
+
+        No workflow file in the head tree, no workflow known to GitHub (a disabled one counts)
+        and nothing reported on the PR base commit. A failed read raises and proves nothing.
+        """
+        tree = ["git", "ls-tree", "-r", "--full-tree", "--name-only", head_sha]
+        if self._command([*tree, "--", ".github/workflows"]):
+            return False
+        endpoint = f"{self._path(repo)}/actions/workflows?per_page=100"
+        if self._rows(repo, endpoint, "workflows"):
+            return False
+        base_sha = _sha(base_sha)
+        return not (
+            self._checks(repo, base_sha, set(), [], exclude_apps)
+            or self._statuses(repo, base_sha, set())
+        )
+
+    def expects_push_ci(
+        self, repo: Repository, base_sha: str, checks: set[tuple[str, int | None]]
+    ) -> bool:
+        """Whether a commit merged onto `base_sha` owes these required checks from push CI.
+
+        True when the base carries one of them, or still has an unfinished default-branch push
+        run that may register one. A required check of pull requests only does neither.
+        """
+        base_sha = _sha(base_sha)
+        if any(_text(r.get("status")) != "completed" for r in self._merged_runs(repo, base_sha)):
+            return True
+        registered = self._checks(repo, base_sha, checks, [])
+        registered.extend(self._statuses(repo, base_sha, checks))
+        return any(self._registered(registered, name, app) for name, app in checks)
+
+    @staticmethod
+    def _registered(evidence: list[CIEvidence], name: str, app: int | None) -> bool:
+        return any(
+            e.name == name and (app is None or e.app_id == app) and e.kind in {"check", "status"}
+            for e in evidence
+        )
 
     def inspect_merged_ci(self, repo: Repository, sha: str, *, exclude_apps=()) -> CI:
         """Read the default-branch CI registered for one exact commit.
@@ -941,12 +995,7 @@ class GitHub:
                 )
             )
         for name, app in sorted(required, key=lambda item: (item[0], item[1] or 0)):
-            if not any(
-                e.name == name
-                and (app is None or e.app_id == app)
-                and e.kind in {"check", "status"}
-                for e in evidence
-            ):
+            if not self._registered(evidence, name, app):
                 evidence.append(
                     CIEvidence(
                         "missing",
