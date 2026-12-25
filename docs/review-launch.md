@@ -72,7 +72,7 @@ taskwatch starts the command and reads what it prints; it does not sit between t
 Run the same launcher by hand, with the other launch layer:
 
 ```sh
-python3 -m taskwatch.reviewer_launch \
+python3 -P -m taskwatch.reviewer_launch \
   --agent examples/omp/reviewer.md \
   --guidelines docs/review --review code \
   --layer docs/launch/omp-alone.md \

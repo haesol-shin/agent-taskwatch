@@ -169,9 +169,9 @@ def _repeated(last: Mapping) -> tuple[str, ...]:
 
 def _changed_lines(repo: Path, env: Mapping[str, str], old: str, new: str, path: str):
     """The hunks of one modified file as (removed lines, added lines) pairs."""
-    out = _git_ok(
-        repo, ["diff", "-U0", "--no-renames", "--no-color", old, new, "--", path], env=env
-    )
+    # A host's `diff.submodule=diff` would run diff inside a submodule, under its own config.
+    argv = ["diff", "-U0", "--submodule=short", "--no-renames", "--no-color", old, new]
+    out = _git_ok(repo, [*argv, "--", path], env=env)
     hunks: list[tuple[list[str], list[str]]] = []
     for line in out.decode("utf-8", "replace").splitlines():
         if line.startswith("@@"):

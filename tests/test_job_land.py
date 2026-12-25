@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from taskwatch import job_land, job_text
+from taskwatch import job_land, job_runner, job_text
 from taskwatch.forge import CI, CIEvidence
 from taskwatch.job_cli import main as cli_main
 from taskwatch.job_runner import Ctx, run_job
@@ -1505,6 +1505,48 @@ def test_landing_runs_no_program_of_a_submodule_in_the_worktree(make, tmp_path, 
             tx.state["replay"] = {"from": "", "commit": "", "base": job.base}
             with pytest.raises(job_land.LandStop, match="changed during stack replay"):
                 tx.finish_replay()
+    assert not marker.exists()
+
+
+def test_replay_reset_runs_no_program_of_a_submodule(make, tmp_path):
+    lab = make(window=30)
+    lab.prepare()
+    marker = tmp_path / "marker"
+    sub = add_submodule_with_program(lab.tree, marker, "core.fsmonitor")
+    modules = '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n'
+    (lab.tree / ".gitmodules").write_text(modules, encoding="utf-8")
+    git(lab.tree, "add", ".gitmodules")
+    git(lab.tree, "commit", "-m", "name sub")
+    git(sub, "commit", "-am", "change")
+    git(lab.tree, "commit", "-am", "move sub")
+    marker.unlink()  # The commits above ran the program.
+    git(lab.repo, "config", "submodule.recurse", "true")
+    git(lab.repo, "config", "submodule.sub.active", "true")
+    job = lab.put("land")
+    head, parent = git(lab.tree, "rev-parse", "HEAD", "HEAD^").split()
+    ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+    with (lab.repo / ".git" / "HEAD").open() as lock:
+        tx = job_land.Transaction(ctx, lock.fileno())
+        tx.state["replay"] = {"from": head, "commit": parent, "base": job.base, "onto": job.base}
+        with pytest.raises(job_land.FreshnessRequeued):
+            tx.finish_replay()
+    assert git(lab.tree, "rev-parse", "HEAD") == parent
+    assert not marker.exists()
+
+
+def test_the_fetch_after_a_landing_fix_runs_no_program_of_a_submodule(make, tmp_path):
+    lab = make(window=30)
+    lab.prepare()
+    marker = tmp_path / "marker"
+    sub = add_submodule_with_program(lab.tree, marker)
+    git(sub, "config", "remote.origin.url", str(lab.bare))
+    git(sub, "config", "remote.origin.uploadpack", f"touch '{marker}'; false")
+    modules = '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tfetchRecurseSubmodules = true\n'
+    (lab.tree / ".gitmodules").write_text(modules, encoding="utf-8")
+    state = {"restart_after_fix": True, "repo": {"default_branch": "main"}}
+    job = lab.put("check", land_state=state)
+    ctx = Ctx(lab.jobs, load_job_config(lab.root), job, lab.folder(), lab.tree)
+    assert job_runner._restart_landing(ctx)["base"] == job.base
     assert not marker.exists()
 
 

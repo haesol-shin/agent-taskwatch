@@ -76,7 +76,7 @@ All notable changes to agent-taskwatch are documented here. The format is based 
 - The job copy of the review documents keeps the installed shape and holds the shipped documents the guides link, the review basis covers every copied document under its path in the copy, and a copy whose link names no file stops the job before the review and returns that review's reservation; CI rejects the same defect in the installed tree ([review guide](docs/review/README.md)).
 
 ### Security
-- Checking, saving, cleaning up and landing a worktree no longer run programs that a submodule's own Git config names. A populated submodule now counts as an uncommitted change, even when it is clean.
+- Checking, reviewing, cleaning up and landing a worktree no longer run programs that a submodule's own Git config names. A code result with a populated submodule is now refused as uncommitted, even when the submodule is clean, and cleanup keeps such a worktree instead of deleting unsaved work in it ([cleanup](docs/configuration.md#code-job-work-folders)).
 - Heavy command shims and the `taskwatch` commands given to an agent no longer import a `taskwatch` package from the worktree they run in. A host whose `review_command` runs `python3 -m taskwatch.reviewer_launch` should add `-P` before `-m` ([example](docs/review-launch.md#through-taskwatch)).
 
 ### Added

@@ -1613,7 +1613,8 @@ class Transaction:
         ):
             raise LandStop("land_review_stale", "workspace changed during stack replay")
         if head != replay["commit"]:
-            self.git("-C", job.workspace, "reset", "--hard", replay["commit"])
+            reset = ("reset", "--hard", "--no-recurse-submodules")
+            self.git("-C", job.workspace, *reset, replay["commit"])
         _apply(
             self.ctx,
             lambda j: {

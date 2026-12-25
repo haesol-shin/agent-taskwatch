@@ -1040,14 +1040,30 @@ def test_cleanup_runs_no_program_of_a_submodule_and_keeps_its_work(board, tmp_pa
     assert "submodules" in board.get(job_id).workspace_state
 
 
-def test_saving_uncommitted_work_runs_no_program_of_a_submodule(board, tmp_path):
+def test_old_worktree_with_a_populated_submodule_and_other_changes_is_kept(board, tmp_path):
     job_id, path = settled(board)
     marker = tmp_path / "marker"
-    add_submodule_with_program(path, marker)
+    sub = add_submodule_with_program(path, marker)
     (path / "out.txt").write_text("changed\n", encoding="utf-8")
     board.finish_step(job_id, "done")
     board.scan(AGED)
     job = board.get(job_id)
     assert not marker.exists()
+    assert job.workspace_state == "kept: cannot save the work in the populated submodule 'sub'"
+    assert (sub / "lib.txt").read_text(encoding="utf-8") == "LIB\n"
+    assert (path / "out.txt").read_text(encoding="utf-8") == "changed\n"
+
+
+def test_saving_the_patch_runs_no_program_of_a_former_submodule(board, tmp_path):
+    job_id, path = settled(board)
+    marker = tmp_path / "marker"
+    add_submodule_with_program(path, marker, "diff.external")
+    git(path, "config", "diff.submodule", "diff")
+    git(path, "rm", "--cached", "sub")
+    board.finish_step(job_id, "done")
+    board.scan(AGED)
+    job = board.get(job_id)
+    assert not marker.exists()
     assert job.workspace_state == "removed (saved uncommitted work)"
-    assert b"changed" in (board.jobs.folder(job) / "outputs" / "uncommitted.patch").read_bytes()
+    with tarfile.open(board.jobs.folder(job) / "outputs" / "untracked.tar") as tar:
+        assert "sub/lib.txt" in tar.getnames()

@@ -1847,6 +1847,7 @@ def _restart_landing(ctx: Ctx) -> dict:
         ctx.workspace,
         env,
         "fetch",
+        "--no-recurse-submodules",  # a submodule's config can name programs to run
         "--no-tags",
         "origin",
         f"+refs/heads/{branch}:{ref}",

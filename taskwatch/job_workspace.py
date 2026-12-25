@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from .fingerprint import FingerprintError, populated_submodules
 from .job_cleanup import remove_tree, tree_size
 from .jobs import JobConfig, Jobs, JobState, follow_links, origin_identity
 
@@ -422,12 +423,15 @@ def _save_uncommitted(job: JobState, path: Path, outputs: Path, env: Mapping[str
     if problem:
         return problem
     try:
+        # The patch and the tar hold nothing of the work inside a submodule.
+        if submodules := populated_submodules(path, env):
+            return f"cannot save the work in the populated submodule {submodules[0]!r}"
         outputs.mkdir(exist_ok=True)
         names = _git_bytes(path, env, "ls-files", "--others", "--exclude-standard", "-z")
         if isinstance(names, str):
             return f"could not list untracked files: {names}"
         # Git must not look inside a submodule, whose config can name programs to run.
-        diff = ("diff", "--binary", "--ignore-submodules=dirty", "HEAD")
+        diff = ("diff", "--binary", "--ignore-submodules=dirty", "--submodule=short", "HEAD")
         problem = _git_file(path, env, outputs / "uncommitted.patch", *diff)
         if problem:
             return f"could not save uncommitted.patch: {problem}"
@@ -436,7 +440,7 @@ def _save_uncommitted(job: JobState, path: Path, outputs: Path, env: Mapping[str
             for name in filter(None, names.decode("utf-8", "surrogateescape").split("\0")):
                 tar.add(path / name, arcname=name, recursive=name.endswith("/"))
         os.replace(part, outputs / "untracked.tar")
-    except (OSError, tarfile.TarError, subprocess.SubprocessError) as exc:
+    except (OSError, tarfile.TarError, subprocess.SubprocessError, FingerprintError) as exc:
         return f"could not save uncommitted work: {exc}"
     return ""
 

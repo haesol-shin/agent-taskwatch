@@ -46,20 +46,17 @@ def uncommitted_changes(repo: Path, env: Mapping[str, str] | None = None) -> tup
         detail = proc.stderr.strip() or "git status failed"
         raise FingerprintError(detail)
     status = tuple(line for line in proc.stdout.splitlines() if line.strip())
-    return (*_populated_submodules(repo, env), *status)
+    # The repr keeps a name that is not UTF-8 printable in the messages built from this line.
+    submodules = populated_submodules(repo, env)
+    return (*(f"?? {p!r} (populated submodule, not inspected)" for p in submodules), *status)
 
 
-def _populated_submodules(repo: Path, env: Mapping[str, str] | None) -> list[str]:
-    """A porcelain-like line for each submodule entry of the index that holds a repository."""
+def populated_submodules(repo: Path, env: Mapping[str, str] | None = None) -> list[str]:
+    """The submodule entries of the index that hold a repository, relative to `repo`."""
     # ":/" lists the whole work copy, as status does, when `repo` is a folder inside it.
     entries = _git_ok(repo, ["ls-files", "--stage", "-z", "--", ":/"], env=env).split(b"\0")
     paths = {os.fsdecode(e.partition(b"\t")[2]) for e in entries if e.startswith(b"160000 ")}
-    # The repr keeps a name that is not UTF-8 printable in the messages built from this line.
-    return [
-        f"?? {path!r} (populated submodule, not inspected)"
-        for path in sorted(paths)
-        if os.path.lexists(repo / path / ".git")
-    ]
+    return [path for path in sorted(paths) if os.path.lexists(repo / path / ".git")]
 
 
 def head_sha(repo: Path, env: Mapping[str, str] | None = None) -> str:
