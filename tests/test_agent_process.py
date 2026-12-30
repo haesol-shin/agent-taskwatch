@@ -108,7 +108,8 @@ def test_abort_interrupts_wait_and_unread_input(tmp_path, message):
     result = launch(
         tmp_path,
         "import os, pathlib, signal; "
-        "pathlib.Path('ready').write_text(str(os.getpid())); signal.pause()",
+        "pending = pathlib.Path('ready.tmp'); pending.write_text(str(os.getpid())); "
+        "pending.replace('ready'); signal.pause()",
         message,
         tick=tick,
         abort=abort,
@@ -272,7 +273,9 @@ def test_remaining_group_descendants_die_even_after_leader_exit(
             )
             + "  fd = os.open('descendant-writes', os.O_WRONLY | os.O_CREAT, 0o600)\n"
             "  os.write(fd, b'first write')\n"
-            "  pathlib.Path('descendant').write_text(str(os.getpid()))\n"
+            "  pending = pathlib.Path('descendant.tmp')\n"
+            "  pending.write_text(str(os.getpid()))\n"
+            "  pending.replace('descendant')\n"
             "  os.write(w, b'1')\n"
             "  os.close(w)\n"
             "  while True:\n"
@@ -320,7 +323,8 @@ def test_tick_exception_kills_group_reaps_leader_and_closes_descriptors(tmp_path
         launch(
             tmp_path,
             "import os, pathlib, signal; "
-            "pathlib.Path('ready').write_text(str(os.getpid())); signal.pause()",
+            "pending = pathlib.Path('ready.tmp'); pending.write_text(str(os.getpid())); "
+            "pending.replace('ready'); signal.pause()",
             message,
             tick=tick,
         )
