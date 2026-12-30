@@ -315,7 +315,9 @@ def test_cancellation_stops_and_reaps_signal_ignoring_descendants(tmp_path, guid
         "child = os.fork()\n"
         "if child == 0:\n"
         "    while True: time.sleep(1)\n"
-        f"Path({str(ready)!r}).write_text(f'{{os.getpid()}} {{child}}')\n"
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r})\n"
+        "pending.write_text(f'{os.getpid()} {child}')\n"
+        f"pending.replace({str(ready)!r})\n"
         "while True: time.sleep(1)\n",
     )
     proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -455,7 +457,9 @@ def test_killing_the_launcher_does_not_leave_omp_running(tmp_path, guidelines, c
         tmp_path,
         guidelines,
         "import os, time\nfrom pathlib import Path\n"
-        f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r})\n"
+        "pending.write_text(str(os.getpid()))\n"
+        f"pending.replace({str(ready)!r})\n"
         "time.sleep(60)\n",
     )
     proc = subprocess.Popen(argv, env=env)
