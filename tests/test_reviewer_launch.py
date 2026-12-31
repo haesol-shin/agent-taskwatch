@@ -381,7 +381,9 @@ def detached_peer(pid_file, after):
         "    os.close(write_fd)\n"
         "    grandchild_pid = os.read(read_fd, 40).decode()\n"
         "    os.close(read_fd)\n"
-        f"    Path({str(pid_file)!r}).write_text(f'{{os.getpid()}} {{grandchild_pid}}')\n"
+        f"    pending = Path({str(pid_file.with_suffix('.tmp'))!r})\n"
+        "    pending.write_text(f'{os.getpid()} {grandchild_pid}')\n"
+        f"    pending.replace({str(pid_file)!r})\n"
         "    while True: time.sleep(1)\n"
         f"while not Path({str(pid_file)!r}).exists(): time.sleep(0.01)\n" + after
     )
@@ -420,13 +422,24 @@ def test_detached_descendants_are_reaped_without_holding_output_pipes(
     if mode != "exit":
         # An outer subprocess deadline catches close() blocking on a reader's stdout lock.
         # The actual RPC reader still receives the launcher's inherited stdout pipe.
+        # The short ready limit starts only once the peer has published its pids.
+        after_publication = (
+            "import time\n"
+            "wait = RpcClient._wait\n"
+            "def wait_for_peer(*args, **kwargs):\n"
+            f"    while not Path({str(pid_file)!r}).exists():\n"
+            "        time.sleep(0.01)\n"
+            "    return wait(*args, **kwargs)\n"
+            "RpcClient._wait = wait_for_peer\n"
+        )
         driver = (
             "import json, sys\nfrom pathlib import Path\n"
             "from taskwatch.job_rpc import RpcClient, RpcError\n"
-            f"rpc = RpcClient(json.loads(sys.argv[1]), Path.cwd(), "
+            + (after_publication if mode == "rpc_timeout" else "")
+            + f"rpc = RpcClient(json.loads(sys.argv[1]), Path.cwd(), "
             f"stderr_path=Path({str(tmp_path / 'rpc.stderr')!r}))\n"
             "try:\n"
-            f"    rpc.start({0.5 if mode == 'rpc_timeout' else 5})\n"
+            f"    rpc.start({0.5 if mode == 'rpc_timeout' else 60})\n"
             "except RpcError as exc:\n"
             "    print(type(exc).__name__ + ': ' + str(exc), flush=True)\n"
             "else:\n"
@@ -435,16 +448,18 @@ def test_detached_descendants_are_reaped_without_holding_output_pipes(
             "    rpc.close(kill=True)\n"
         )
         argv = [sys.executable, "-c", driver, json.dumps(argv)]
-    started = time.monotonic()
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, timeout=8)
+        result = subprocess.run(argv, env=env, capture_output=True, timeout=60)
         assert result.returncode == (5 if mode == "exit" else 0)
         if mode == "rpc_exit":
             assert b"code 5" in result.stdout
         elif mode == "rpc_timeout":
             assert b"RpcTimeout:" in result.stdout
-        assert time.monotonic() - started < 7
-        for pid in map(int, pid_file.read_text().split()):
+        # Timed from publication, so a slow peer start does not count against the cleanup.
+        assert time.time() - pid_file.stat().st_mtime < 7
+        pids = [int(pid) for pid in pid_file.read_text().split()]
+        assert len(pids) == 2
+        for pid in pids:
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
     finally:
