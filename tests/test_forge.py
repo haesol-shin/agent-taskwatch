@@ -44,6 +44,12 @@ def save():
     state_file.write_text(json.dumps(state))
 
 
+def hang():
+    # Tells the test that the write is saved, so it can time this call out.
+    state_file.with_name("saved").touch()
+    time.sleep(10)
+
+
 def emit(value):
     print(json.dumps(value))
 
@@ -78,7 +84,7 @@ if args[:1] == ["api"]:
         })
         save()
         if state.get("reply_timeout"):
-            time.sleep(10)
+            hang()
         if state.get("reply_lost_ack"):
             fail()
         emit({"id": 91})
@@ -181,7 +187,7 @@ if args[:2] == ["pr", "create"]:
     state["pull_pages"] = [[pr]]
     save()
     if state.get("create_timeout"):
-        time.sleep(10)
+        hang()
     if state.get("create_lost_ack"):
         fail()
     print(pr["html_url"])
@@ -206,7 +212,7 @@ elif args[:2] == ["pr", "edit"]:
         pr["body"] = state["edit_body"]
     save()
     if state.get("edit_timeout"):
-        time.sleep(10)
+        hang()
     if state.get("edit_lost_ack"):
         fail()
 elif args[:2] == ["pr", "merge"]:
@@ -223,7 +229,7 @@ elif args[:2] == ["pr", "merge"]:
         pr.update(state="closed", merged=True, merge_commit_sha=state["squash"])
     save()
     if state.get("merge_timeout"):
-        time.sleep(10)
+        hang()
     if state.get("merge_lost_ack"):
         fail()
 elif args[:2] == ["run", "rerun"]:
@@ -347,6 +353,25 @@ class ForgeFixture:
 @pytest.fixture
 def forge(tmp_path):
     return ForgeFixture(tmp_path)
+
+
+def time_out_after_save(forge, monkeypatch):
+    """Expire a hanging write only once the fake has saved it, however slow the host is."""
+    saved = forge.state_file.with_name("saved")
+
+    class Popen(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            if timeout is None:
+                return super().communicate(input)
+            while True:
+                try:
+                    return super().communicate(input, timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    if saved.exists():
+                        saved.unlink()
+                        raise
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
 
 
 def test_observed_success_preserves_exact_repository_pr_head_and_run(forge):
@@ -1000,10 +1025,10 @@ def test_same_attempt_duplicates_cannot_hide_failure(forge):
 
 
 @pytest.mark.parametrize("operation", ["create", "merge"])
-def test_timeout_after_write_is_reconciled_without_repeating_write(forge, operation):
+def test_timeout_after_write_is_reconciled_without_repeating_write(forge, monkeypatch, operation):
     forge.data[f"{operation}_timeout"] = True
     forge.save()
-    forge.client.timeout = 0.5
+    time_out_after_save(forge, monkeypatch)
     body = forge.body_file()
     with pytest.raises(Uncertain):
         if operation == "create":
@@ -1363,11 +1388,11 @@ def test_edit_pull_request_rejects_head_drift_before_write(forge):
         ("edit_timeout", True),
     ],
 )
-def test_edit_pull_request_requires_exact_acknowledged_readback(forge, setting, value):
+def test_edit_pull_request_requires_exact_acknowledged_readback(forge, monkeypatch, setting, value):
     forge.data[setting] = value
     forge.save()
     if setting == "edit_timeout":
-        forge.client.timeout = 0.15
+        time_out_after_save(forge, monkeypatch)
     with pytest.raises(Uncertain):
         forge.client.edit_pull_request(forge.repo, 17, forge.head, "new title", forge.body_file())
     assert "edited_body" in forge.observed()
@@ -1467,15 +1492,14 @@ def test_post_review_reply_uses_rest_root_and_preserves_exact_body(forge):
 
 
 @pytest.mark.parametrize("failure", ["reply_lost_ack", "reply_timeout"])
-def test_post_reply_uncertainty_is_reconciled_without_reposting(forge, failure):
+def test_post_reply_uncertainty_is_reconciled_without_reposting(forge, monkeypatch, failure):
     body = review_reply()["body"]
     forge.data[failure] = True
     forge.save()
     if failure == "reply_timeout":
-        forge.client.timeout = 0.15
+        time_out_after_save(forge, monkeypatch)
     with pytest.raises(Uncertain):
         forge.client.post_review_reply(forge.repo, 17, 1, body)
-    forge.client.timeout = 30
     assert forge.client.find_review_reply(forge.repo, 17, 1, body, "answer") is True
     assert forge.observed()["reply_posts"] == [body]
 
