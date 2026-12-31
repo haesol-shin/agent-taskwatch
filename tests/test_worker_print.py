@@ -231,8 +231,10 @@ def test_worker_failures_retain_logs_without_fallback_or_check_advancement(
     env = print_env(tmp_path, monkeypatch, script)
     if failure == "missing":
         env.config = replace(env.config, worker_command=("missing-worker.invalid",))
-    if failure in {"timeout", "feed_timeout", "closed_stdin"}:
+    if failure in {"timeout", "feed_timeout"}:
         env.config = replace(env.config, rpc_timeout=0.3)
+    if failure == "closed_stdin":
+        env.config = replace(env.config, rpc_timeout=60)  # the closed pipe must end it
     if failure in {"feed_timeout", "closed_stdin"}:
         env.put("work", prompt="large prompt " * 100000)
         code = run_job(env.jobs, env.config, env.job.id, env.attempt)
@@ -243,6 +245,8 @@ def test_worker_failures_retain_logs_without_fallback_or_check_advancement(
     assert current.stage == "work" and current.ended_at == 0
     assert not current.checks and not current.reviews
     assert current.error and len(current.error) < 6000
+    if failure == "closed_stdin":
+        assert "stdin" in current.error
     assert current.session_path == current.session_dir == ""
     assert not env.state.exists()
     logs = env.folder() / "logs"
@@ -286,6 +290,7 @@ def test_printed_completion_is_not_exit_and_stale_attempt_cannot_advance(tmp_pat
         f"pathlib.Path({str(ready)!r}).touch(); time.sleep(30)"
     )
     env = print_env(tmp_path, monkeypatch, script)
+    env.config = replace(env.config, rpc_timeout=60)
     monkeypatch.setattr(job_runner, "WATCH_EVERY", 0.01)
     env.put("work")
     result = []
@@ -294,7 +299,7 @@ def test_printed_completion_is_not_exit_and_stale_attempt_cannot_advance(tmp_pat
     )
     worker.start()
     try:
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert ready.exists() and worker.is_alive()
@@ -447,6 +452,7 @@ def test_stale_replacement_cancels_blocked_prompt_feed(tmp_path, monkeypatch):
         monkeypatch,
         f"import pathlib, signal; pathlib.Path({str(ready)!r}).touch(); signal.pause()",
     )
+    env.config = replace(env.config, rpc_timeout=60)
     monkeypatch.setattr(job_runner, "WATCH_EVERY", 0.01)
     env.put("work", prompt="prompt " * 200000)
     result = []
@@ -455,7 +461,7 @@ def test_stale_replacement_cancels_blocked_prompt_feed(tmp_path, monkeypatch):
     )
     worker.start()
     try:
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert ready.exists() and worker.is_alive()

@@ -1045,21 +1045,33 @@ def test_timeout_after_write_is_reconciled_without_repeating_write(forge, monkey
 def test_cancelled_default_branch_lookup_terminates_process_group(forge):
     executable = forge.target.parent / "bin" / "git"
     marker = forge.target.parent / "pid"
+    pending = marker.with_suffix(".tmp")
     executable.write_text(
-        f"#!{sys.executable}\nimport os, time\n"
-        f"open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
-        "time.sleep(10)\n"
+        f"#!{sys.executable}\nimport os, time\nfrom pathlib import Path\n"
+        f"pending = Path({str(pending)!r})\n"
+        "pending.write_text(str(os.getpid()))\n"
+        f"pending.replace({str(marker)!r})\n"
+        "time.sleep(120)\n"
     )
     executable.chmod(0o700)
-    program = """
-import signal
+    # The alarm is armed only inside default_branch's wait, after the fake git published its pid.
+    program = f"""
+import signal, subprocess, time
+from pathlib import Path
 from taskwatch.job_workspace import default_branch
 class Cancelled(Exception):
     pass
 def cancel(signum, frame):
     raise Cancelled()
+communicate = subprocess.Popen.communicate
+def cancel_once_started(proc, *args, **kwargs):
+    subprocess.Popen.communicate = communicate
+    while not Path({str(marker)!r}).exists():
+        time.sleep(0.01)
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    return communicate(proc, *args, **kwargs)
+subprocess.Popen.communicate = cancel_once_started
 signal.signal(signal.SIGALRM, cancel)
-signal.setitimer(signal.ITIMER_REAL, 0.5)
 try:
     default_branch('.', __import__('os').environ)
 except Cancelled:
@@ -1071,7 +1083,7 @@ except Cancelled:
             env=forge.env,
             capture_output=True,
             text=True,
-            timeout=3,
+            timeout=60,
         )
         assert result.returncode == 0
         assert result.stdout.strip() == "cancelled and reaped"

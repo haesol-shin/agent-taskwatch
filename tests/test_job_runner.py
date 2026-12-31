@@ -18,7 +18,7 @@ import pytest
 from taskwatch import job_runner, review_docs
 from taskwatch.fingerprint import files_fingerprint, head_sha
 from taskwatch.job_cli import main as cli_main
-from taskwatch.job_rpc import FrameDecoder, RpcError
+from taskwatch.job_rpc import FrameDecoder, RpcClient, RpcError
 from taskwatch.job_runner import run_job
 from taskwatch.job_scan import scan_jobs
 from taskwatch.jobs import JobConfig, Jobs, JobState
@@ -27,6 +27,7 @@ from tests.git_fixture import add_hijacking_package, make_repo
 from tests.spec_fixture import VALID_SPEC
 from tests.test_jobs import host_config
 from tests.verdicts import CODE_PASS
+from tests.warp_clock import WarpedTime
 
 FAKE = Path(__file__).with_name("fake_omp.py")
 PASS = (
@@ -489,11 +490,22 @@ def test_a_killed_slot_holder_frees_its_slot(env):
     assert len(fds) == 1 and fds[0] is not None
 
 
-def test_waiting_for_a_slot_is_outside_the_check_timeout(env, tmp_path):
+def test_waiting_for_a_slot_is_outside_the_check_timeout(env, tmp_path, monkeypatch):
     env.seed({})
-    ctx = _slot_ctx(env, 1, [sys.executable, "-c", "print('ok')"], rpc_timeout=0.2)
+    ctx = _slot_ctx(env, 1, [sys.executable, "-c", "print('ok')"], rpc_timeout=60)
     holder = _hold_slot(ctx)
     timer = threading.Timer(0.5, holder.kill)
+    clock = WarpedTime()
+    monkeypatch.setattr(job_runner, "time", clock)
+    acquire = job_runner._acquire_slot
+
+    def acquire_after_an_hour(ctx):
+        # A deadline taken before the slot wait has now expired; a slow command start has not.
+        slot = acquire(ctx)
+        clock.sleep(3600)
+        return slot
+
+    monkeypatch.setattr(job_runner, "_acquire_slot", acquire_after_an_hour)
     try:
         timer.start()
         record, problems = job_runner._run_command(ctx, tmp_path / "check.log")
@@ -621,12 +633,22 @@ def test_no_check_slots_leaves_the_host_unlimited(env):
     assert not (env.jobs.state.dir / "check-slots").exists()
 
 
-def test_prompt_result_alone_is_not_acceptance(env):
-    env.config = JobConfig(omp_command=env.config.omp_command, rpc_timeout=1)
+def short_prompt_wait(monkeypatch) -> None:
+    """Expire only the prompt wait: a short rpc_timeout would also time the peer's start."""
+    prompt = RpcClient.prompt_and_wait
+    monkeypatch.setattr(
+        RpcClient, "prompt_and_wait", lambda client, message, _: prompt(client, message, 1)
+    )
+
+
+def test_prompt_result_alone_is_not_acceptance(env, monkeypatch):
+    env.config = replace(env.config, rpc_timeout=60)
+    short_prompt_wait(monkeypatch)
     env.scenario([work_turn(no_settle=True)])
     assert env.run("work") == 1
     job = env.get()
     assert job.stage == "work" and "timed out" in job.error and job.ended_at == 0
+    assert len(env.prompts()) == 1
     env.scenario([work_turn(no_agent_start=True)])
     assert env.run("work") == 1
     assert "agent_start" in env.get().error
@@ -973,21 +995,25 @@ def test_check_judges_files_after_the_command_and_kills_strays(tmp_path, monkeyp
     assert not stray.exists()
 
 
-def test_pending_async_work_is_not_accepted(env):
-    env.config = replace(env.config, rpc_timeout=1)
+def test_pending_async_work_is_not_accepted(env, monkeypatch):
+    env.config = replace(env.config, rpc_timeout=60)
+    short_prompt_wait(monkeypatch)
     env.scenario([work_turn(pending_async=True)])
     assert env.run("work") == 1
     job = env.get()
     assert job.stage == "work" and "timed out" in job.error
+    assert len(env.prompts()) == 1
 
 
-def test_pending_async_review_is_not_accepted(env):
+def test_pending_async_review_is_not_accepted(env, monkeypatch):
     env.scenario([{"reply": PASS, "pending_async": True}])
     env.to_review()
-    env.config = replace(env.config, rpc_timeout=1)
+    env.config = replace(env.config, rpc_timeout=60)
+    short_prompt_wait(monkeypatch)
     assert env.run("review") == 1
     job = env.get()
     assert job.stage == "review" and job.reviews == () and "timed out" in job.error
+    assert len(env.prompts()) == 1
 
 
 @pytest.mark.parametrize(
@@ -1605,9 +1631,9 @@ def test_a_new_attempt_keeps_the_worker_role_frozen_at_submit(tmp_path, monkeypa
     ],
 )
 def test_a_failed_model_binding_stops_before_any_prompt_and_keeps_the_transcript(
-    env, extra, problem
+    env, monkeypatch, extra, problem
 ):
-    env.config = replace(env.config, rpc_timeout=1)
+    env.config = replace(env.config, rpc_timeout=60)
     set_roles(env, **{"@task": "alpha/one"})
     on_model(env, "--model", "@task")
     env.scenario([QUOTA])
@@ -1618,9 +1644,19 @@ def test_a_failed_model_binding_stops_before_any_prompt_and_keeps_the_transcript
 
     set_roles(env, **{"@task": "beta/two"})
     env.scenario([work_turn()], **extra)
+    if extra.get("open") == "hang":
+        # Expire only the unanswered request, not the start of the process before it.
+        open_session = RpcClient.open_session
+        monkeypatch.setattr(
+            RpcClient,
+            "open_session",
+            lambda client, path, _, **model: open_session(client, path, 1, **model),
+        )
     assert env.run("work") == 1
     job = env.get()
     assert job.stage == "work" and problem in job.error
+    if extra.get("open") == "hang":
+        assert "open_session" in job.error
     if extra.get("open") == "reject":
         assert "open_session" in job.error and "provider and modelId" in job.error
     assert len(env.prompts()) == 1  # only the first attempt's prompt

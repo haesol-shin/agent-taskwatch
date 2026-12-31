@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from taskwatch import job_runner, review_print
+from taskwatch import agent_process, job_runner, review_print
 from taskwatch.executor import (
     CATEGORIES,
     DESIGN_KEYS,
@@ -25,6 +25,7 @@ from taskwatch.jobs import load_job_config
 from taskwatch.review_docs import docs_dir
 from tests.test_job_delivery import write_config
 from tests.test_job_runner import PASS, Env, work_turn
+from tests.warp_clock import WarpedTime
 
 SCHEMA = json.loads((docs_dir("launch") / review_print.SCHEMA_NAME).read_text(encoding="utf-8"))
 ANSWER = {
@@ -328,8 +329,8 @@ def test_generic_mentions_of_429_are_not_a_rate_limit(env, shell):
 
 def test_a_command_that_never_finishes_is_stopped(env):
     use(env, "", shell="cat > /dev/null; sleep 30")
-    env.config = replace(env.config, rpc_timeout=1)
     env.to_review()
+    env.config = replace(env.config, rpc_timeout=1)  # after the check, which it would also limit
     assert env.run("review") == 1
     assert "deadline" in env.get().error
 
@@ -361,7 +362,10 @@ def test_reviewer_cancellation_and_stale_replacement_stop_real_process(
     )
     env.to_review()
     env.config = replace(
-        env.config, review_mode="print", review_command=(sys.executable, "-c", script)
+        env.config,
+        review_mode="print",
+        review_command=(sys.executable, "-c", script),
+        rpc_timeout=60,
     )
     monkeypatch.setattr(job_runner, "WATCH_EVERY", 0.01)
     env.put("review", prompt="prompt " * 200000 if phase == "feed" else env.get().prompt)
@@ -373,7 +377,7 @@ def test_reviewer_cancellation_and_stale_replacement_stop_real_process(
     )
     worker.start()
     try:
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 60
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert ready.exists() and worker.is_alive()
@@ -399,24 +403,34 @@ def test_reviewer_cancellation_and_stale_replacement_stop_real_process(
 
 
 @pytest.mark.parametrize("failure", ["feed-timeout", "wait-timeout", "feed-closed"])
-def test_429_before_incomplete_execution_does_not_refund_a_review(env, failure):
+def test_429_before_incomplete_execution_does_not_refund_a_review(env, monkeypatch, failure):
+    ready = env.tmp / "review-ready"
     script = (
-        "import os, signal, sys; "
+        "import os, pathlib, signal, sys; "
         "print('HTTP 429 Too Many Requests; Retry-After: 120', file=sys.stderr, flush=True); "
         + {
             "feed-timeout": "",
             "wait-timeout": "sys.stdin.read(); ",
             "feed-closed": "os.close(0); ",
         }[failure]
-        + "signal.pause()"
+        + f"pathlib.Path({str(ready)!r}).touch(); signal.pause()"
     )
+
+    class ExpiresOnceReady(WarpedTime):
+        """The deadline passes when the peer is in place, however long it took to start."""
+
+        def monotonic(self) -> float:
+            return super().monotonic() + (3600 if ready.exists() else 0)
+
     env.to_review()
     env.config = replace(
         env.config,
         review_mode="print",
         review_command=(sys.executable, "-c", script),
-        rpc_timeout=1,
+        rpc_timeout=60,
     )
+    if failure != "feed-closed":
+        monkeypatch.setattr(agent_process, "time", ExpiresOnceReady())
     changes = {"prompt": "prompt " * 200000} if failure != "wait-timeout" else {}
     assert env.run("review", **changes) == 1
     job = env.get()
