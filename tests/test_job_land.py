@@ -629,7 +629,7 @@ class Lab(Env):
         receipt: str = "k1",
         alias: bool = False,
         land: bool = True,
-        window: int = 2,
+        window: int = 60,
         install: tuple[str, ...] | None = ("install", "{sha}", "{target}"),
         public_base: str = "main",
         blank_body: bool = False,
@@ -1190,7 +1190,7 @@ def test_review_without_a_checked_publication_marker_is_not_landable(make):
 
 
 def test_changed_text_after_publication_returns_to_review_on_the_same_pr(make):
-    lab = make()
+    lab = make(warp=True)
     lab.accept()
     lab.edit(ci=PENDING)
     lab.park("land_ci_failed")
@@ -1814,7 +1814,7 @@ def test_crash_before_the_pr_exists_needs_an_owner_resume_before_creating(make):
 
 @pytest.mark.parametrize("damage", ["duplicate", "closed", "body", "title"])
 def test_a_reconciled_pr_must_be_the_one_reviewed_pr(make, damage):
-    lab = make()
+    lab = make(warp=True)
     lab.accept()
     lab.edit(ci=PENDING)
     lab.park("land_ci_failed")
@@ -1873,7 +1873,7 @@ def test_pr_text_edited_during_ci_blocks_the_merge(make):
     ],
 )
 def test_ci_that_is_not_fully_green_never_merges(make, script):
-    lab = make(ci_fix_max=0)
+    lab = make(ci_fix_max=0, warp=True)
     lab.accept()
     lab.edit(ci=script)
     lab.park("land_ci_failed")
@@ -1896,7 +1896,7 @@ def test_neutral_and_skipped_conclusions_never_stall_the_merge(make):
 
 
 def test_ci_for_another_head_is_never_green(make):
-    lab = make()
+    lab = make(warp=True)
     lab.accept()
     lab.edit(ci=[ci([run_row(head="e" * 40)])])
     job = lab.drive(lambda j: j.stage in STOPPED)
@@ -1913,7 +1913,7 @@ def test_required_check_and_a_successful_run_land(make):
 
 
 def test_a_required_check_that_never_registered_parks(make):
-    lab = make()
+    lab = make(warp=True)
     lab.accept()
     lab.edit(rules=REQUIRED_UNIT, ci=GREEN)
     lab.park("land_ci_failed")
@@ -1921,8 +1921,9 @@ def test_a_required_check_that_never_registered_parks(make):
 
 
 def test_deadline_survives_a_crash_and_a_distinct_resume_opens_a_new_window(make):
-    lab = make(window=6)
+    lab = make()
     lab.accept()
+    lab.configure(rpc_timeout=6)  # real clock: the deadline outlives the killed step
     lab.edit(ci=PENDING)
     lab.scan_once()
     deadline = wait_for(lambda: lab.land().get("ci_deadline"))
@@ -1930,6 +1931,7 @@ def test_deadline_survives_a_crash_and_a_distinct_resume_opens_a_new_window(make
     lab.park("land_ci_failed")
     assert lab.land()["ci_deadline"] == deadline and lab.writes() == ["pr create"]
     lab.edit(ci=GREEN)
+    lab.configure()  # the resumed window has to finish, not expire
     lab.resume()
     lab.finish()
     assert lab.land()["ci_deadline"] > deadline
@@ -2202,7 +2204,7 @@ def test_a_failing_post_merge_run_parks_and_a_resume_never_merges_again(make):
 
 
 def test_no_push_workflow_on_the_default_branch_records_none(make):
-    lab = make()
+    lab = make(warp=True)
     lab.accept()
     lab.edit(ci=[ci([run_row()])])
     lab.finish()
@@ -2229,7 +2231,7 @@ def test_install_disabled_records_a_failed_push_run_and_the_card_names_it(make):
 
 
 def test_install_disabled_records_an_unfinished_push_run_at_the_deadline(make):
-    lab = make(window=2, install=None)
+    lab = make(install=None, warp=True)
     lab.accept()
     lab.edit(ci=[ci([run_row(), push_run(status="in_progress", conclusion=None)])])
     lab.finish()
@@ -2238,7 +2240,7 @@ def test_install_disabled_records_an_unfinished_push_run_at_the_deadline(make):
 
 
 def test_install_disabled_without_a_push_run_records_none(make):
-    lab = make(install=None)
+    lab = make(install=None, warp=True)
     lab.accept()
     lab.edit(ci=[ci([run_row()])])
     lab.finish()
@@ -2259,7 +2261,7 @@ def test_install_enabled_ignores_a_failed_run_of_another_event(make):
 
 
 def test_a_run_registered_inside_the_grace_is_judged_before_install(make):
-    lab = make(window=4)
+    lab = make(warp=True)
     lab.accept()
     # The first merged observation has no push run yet; the run registers inside the grace.
     lab.edit(push_run_late=1, ci=[ci([run_row(), push_run(id=62, conclusion="failure")])])
@@ -2269,7 +2271,7 @@ def test_a_run_registered_inside_the_grace_is_judged_before_install(make):
 
 
 def test_an_unfinished_post_merge_run_parks_at_the_deadline(make):
-    lab = make(window=2)
+    lab = make(warp=True)
     lab.accept()
     lab.edit(ci=[ci([run_row(), push_run(status="in_progress", conclusion=None)])])
     job = lab.park("land_post_merge_failed")
@@ -2690,7 +2692,7 @@ def test_main_fetch_ignores_restricted_remote_tracking_mapping(make):
 
 
 def test_saved_pr_merged_during_ci_resumes_verification_without_remerge(make):
-    lab = make()
+    lab = make(warp=True)
     lab.accept()
     lab.edit(ci=PENDING)
     lab.park("land_ci_failed")
