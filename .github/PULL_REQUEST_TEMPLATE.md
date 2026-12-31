@@ -12,7 +12,7 @@
 
 ## Checklist
 
-- [ ] `uv run ruff check`, `uv run ruff format --check`, and `uv run pytest` pass.
+- [ ] `uv run python scripts/check_fast.py` passes.
 - [ ] `CHANGELOG.md` has a line under `Unreleased` if users can see the change.
 - [ ] Documentation is updated if behavior or configuration changed.
 - [ ] No secrets, personal values, or local paths are included.
